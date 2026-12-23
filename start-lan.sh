@@ -45,6 +45,7 @@ cfg = json.loads(pathlib.Path(src).read_text(encoding="utf-8"))
 
 if not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
     cfg["exe"] = strata_exe
+cfg.setdefault("backend", "hip")
 cfg["host"] = "0.0.0.0"
 cfg["port"] = 8080
 
