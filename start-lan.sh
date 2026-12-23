@@ -112,4 +112,5 @@ exec python -m serve.server \
     --config "$RUNTIME_CFG" \
     --host 0.0.0.0 \
     --port 8080 \
+    --api-monitor \
     --api-key "$STRATA_API_KEY"
