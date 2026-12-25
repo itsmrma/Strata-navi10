@@ -1,24 +1,46 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-STRATA_DIR="/home/itsmrma/Strata"
-TERM_DIR="$STRATA_DIR/terminal"
-VENV_DIR="$TERM_DIR/.venv"
-SITE_PKGS="$VENV_DIR/lib/python3.15/site-packages"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STRATA_DIR="${STRATA_DIR:-$HOME/Strata}"
+TERM_DIR="${STRATA_TERM_DIR:-$SCRIPT_DIR/terminal}"
+if [[ ! -d "$TERM_DIR/serve" ]]; then
+    TERM_DIR="$STRATA_DIR/terminal"
+fi
 
-export ROCM_PATH="$SITE_PKGS/_rocm_sdk_devel"
-export LD_LIBRARY_PATH="$ROCM_PATH/lib:$SITE_PKGS/_rocm_sdk_libraries_gfx101X_dgpu/lib:$SITE_PKGS/_rocm_sdk_core/lib:${LD_LIBRARY_PATH:-}"
-export PATH="$TERM_DIR/build-hip:$ROCM_PATH/bin:$PATH"
+VENV_DIR="${STRATA_VENV:-}"
+if [[ -z "$VENV_DIR" ]]; then
+    for cand in "$SCRIPT_DIR/terminal/.venv" "$STRATA_DIR/terminal/.venv"; do
+        if [[ -x "$cand/bin/python" ]]; then
+            VENV_DIR="$cand"
+            break
+        fi
+    done
+fi
+
+if [[ -n "$VENV_DIR" && -d "$VENV_DIR/lib" ]]; then
+    ROCM_DEVEL="$(find "$VENV_DIR/lib" -maxdepth 3 -type d -name "_rocm_sdk_devel" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$ROCM_DEVEL" ]]; then
+        export ROCM_PATH="$ROCM_DEVEL"
+        SITE_PKGS="$(dirname "$ROCM_DEVEL")"
+        export LD_LIBRARY_PATH="$ROCM_PATH/lib:$SITE_PKGS/_rocm_sdk_libraries_gfx101X_dgpu/lib:$SITE_PKGS/_rocm_sdk_core/lib:${LD_LIBRARY_PATH:-}"
+        export PATH="$ROCM_PATH/bin:$PATH"
+    fi
+    # shellcheck source=/dev/null
+    source "$VENV_DIR/bin/activate"
+fi
+
+export PATH="$SCRIPT_DIR/mistral-5-nano/bin:$STRATA_DIR/terminal/build-hip:$PATH"
 export STRATA_API_KEY="${STRATA_API_KEY:-strata-local}"
+HOST="${STRATA_HOST:-0.0.0.0}"
+PORT="${STRATA_PORT:-8080}"
 
-# Activate virtual environment
-# shellcheck source=/dev/null
-source "$VENV_DIR/bin/activate"
-
-# Locate model config (explicit arg/env -> ~/Strata/strata-lan.json -> ~/.local/share/strata or ~/.strata)
+# Locate model config (explicit arg/env -> mistral-5-nano config -> ~/Strata/strata-lan.json -> ~/.local/share/strata)
 CONFIG_FILE="${1:-${STRATA_CONFIG:-}}"
 if [[ -z "$CONFIG_FILE" ]]; then
-    if [[ -f "$STRATA_DIR/strata-lan.json" ]]; then
+    if [[ -f "$SCRIPT_DIR/mistral-5-nano/data/strata-mistral-5-nano.json" ]]; then
+        CONFIG_FILE="$SCRIPT_DIR/mistral-5-nano/data/strata-mistral-5-nano.json"
+    elif [[ -f "$STRATA_DIR/strata-lan.json" ]]; then
         CONFIG_FILE="$STRATA_DIR/strata-lan.json"
     elif [[ -f "$TERM_DIR/strata.json" ]]; then
         CONFIG_FILE="$TERM_DIR/strata.json"
@@ -28,26 +50,29 @@ if [[ -z "$CONFIG_FILE" ]]; then
 fi
 
 if [[ -z "$CONFIG_FILE" || ! -f "$CONFIG_FILE" ]]; then
-    echo "[strata-lan] Nessun file di configurazione modello (strata.json) trovato." >&2
-    echo "[strata-lan] Scarica/prepara un modello prima di avviare il servizio, oppure imposta STRATA_CONFIG=/percorso/strata.json." >&2
+    echo "[strata-lan] No model config found." >&2
+    echo "[strata-lan] For Mistral 5 Nano, run ./mistral-5-nano/setup.sh /path/to/mistral-5-nano.gguf or set STRATA_CONFIG=/path/to/config.json." >&2
     exit 1
 fi
 
-# Generate a runtime profile with 128K context, int8 KV cache, 256 MiB VRAM reserve, and Vision (if mmproj exists)
 RUNTIME_CFG="/tmp/strata-lan-runtime.json"
-python - "$CONFIG_FILE" "$RUNTIME_CFG" "$TERM_DIR/build-hip/strata" "$TERM_DIR/build-hip/strata-vision" <<'PYEOF'
+ENGINE_MODE="$(python3 - "$CONFIG_FILE" "$RUNTIME_CFG" "$STRATA_DIR/terminal/build-hip/strata" "$STRATA_DIR/terminal/build-hip/strata-vision" "$SCRIPT_DIR/mistral-5-nano/bin/strata-nemochonk" "$HOST" "$PORT" <<'PYEOF'
 import json
 import pathlib
 import sys
 
-src, dst, strata_exe, vision_exe = sys.argv[1:5]
+src, dst, strata_exe, vision_exe, nc_exe, host, port = sys.argv[1:8]
 cfg = json.loads(pathlib.Path(src).read_text(encoding="utf-8"))
 
-if not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
-    cfg["exe"] = strata_exe
+is_nc = (
+    cfg.get("arch") == "nemochonk"
+    or cfg.get("model_name") == "mistral-5-nano"
+    or str(cfg.get("exe", "")).endswith("strata-nemochonk")
+)
+
 cfg.setdefault("backend", "hip")
-cfg["host"] = "0.0.0.0"
-cfg["port"] = 8080
+cfg["host"] = host
+cfg["port"] = int(port)
 
 args = list(cfg.get("args", []))
 
@@ -68,49 +93,72 @@ def set_flag(flag, value=None):
         out.append(str(value))
     return out
 
-args = set_flag("--max-context", "524288")
-args = set_flag("--kv", "int8")
-args = set_flag("--kv-resident", "20480")
-args = set_flag("--vram-reserve-mib", "256")
-
-# Enable Vision if mmproj is configured or present next to the model/pack
-vision_cfg = cfg.get("vision")
-if isinstance(vision_cfg, dict) and vision_cfg.get("mmproj"):
-    vision_cfg["exe"] = vision_exe
-    cfg["vision"] = vision_cfg
-    if "--vision" not in args:
-        args.append("--vision")
+if is_nc:
+    if not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
+        cfg["exe"] = nc_exe
+    cfg.setdefault("model_name", "mistral-5-nano")
+    cfg.setdefault("context", 262144)
+    cfg.setdefault("max_tokens", 64000)
+    args = set_flag("--ctx", str(cfg.get("context", 262144)))
+    args = set_flag("--kv", "q8_0")
+    if "--tmax" not in args:
+        args = set_flag("--tmax", "1024")
+    if "--vram-reserve-mib" not in args:
+        args = set_flag("--vram-reserve-mib", "192")
+    env = dict(cfg.get("env", {}))
+    env.setdefault("NCX_CPU_ISA", "avx2")
+    env.setdefault("NCX_CPU_PIN", "1")
+    env.setdefault("NCX_CPU_REST", "1")
+    env.setdefault("NCX_ELASTIC_KV", "1")
+    env.setdefault("NCX_KV_MARGIN_MIB", "128")
+    env.setdefault("NCX_RAM_KEEP_GIB", "1.5")
+    env.setdefault("NCX_HIP_RDNA1_FP16", "1")
+    env.setdefault("NCX_C2_ASSIST_R", "0.50")
+    cfg["env"] = env
+    engine_mode = "nemochonk"
 else:
-    # Auto-detect mmproj*.gguf near pack or model directory if present
-    search_dirs = []
-    if "--pack" in args:
-        idx = args.index("--pack")
-        if idx + 1 < len(args):
-            p = pathlib.Path(args[idx + 1])
-            search_dirs.extend([p, p.parent])
-    if cfg.get("cwd"):
-        search_dirs.append(pathlib.Path(cfg["cwd"]))
-    mmproj_path = None
-    for d in search_dirs:
-        if d.is_dir():
-            hits = sorted(d.glob("*mmproj*.gguf"))
-            if hits:
-                mmproj_path = str(hits[0])
-                break
-    if mmproj_path:
-        cfg["vision"] = {"exe": vision_exe, "mmproj": mmproj_path}
+    if not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
+        cfg["exe"] = strata_exe
+    args = set_flag("--max-context", "524288")
+    args = set_flag("--kv", "int8")
+    args = set_flag("--kv-resident", "20480")
+    args = set_flag("--vram-reserve-mib", "256")
+    vision_cfg = cfg.get("vision")
+    if isinstance(vision_cfg, dict) and vision_cfg.get("mmproj"):
+        vision_cfg["exe"] = vision_exe
+        cfg["vision"] = vision_cfg
         if "--vision" not in args:
             args.append("--vision")
+    else:
+        search_dirs = []
+        if "--pack" in args:
+            idx = args.index("--pack")
+            if idx + 1 < len(args):
+                p = pathlib.Path(args[idx + 1])
+                search_dirs.extend([p, p.parent])
+        if cfg.get("cwd"):
+            search_dirs.append(pathlib.Path(cfg["cwd"]))
+        for d in search_dirs:
+            if d.is_dir():
+                hits = sorted(d.glob("*mmproj*.gguf"))
+                if hits:
+                    cfg["vision"] = {"exe": vision_exe, "mmproj": str(hits[0])}
+                    if "--vision" not in args:
+                        args.append("--vision")
+                    break
+    engine_mode = "strata"
 
 cfg["args"] = args
-pathlib.Path(dst).write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+pathlib.Path(dst).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+print(engine_mode)
 PYEOF
+)"
 
 cd "$TERM_DIR"
-exec python -m serve.server \
-    --engine strata \
+exec python3 -m serve.server \
+    --engine "$ENGINE_MODE" \
     --config "$RUNTIME_CFG" \
-    --host 0.0.0.0 \
-    --port 8080 \
+    --host "$HOST" \
+    --port "$PORT" \
     --api-monitor \
     --api-key "$STRATA_API_KEY"

@@ -104,15 +104,66 @@ def post_sse(url, body, timeout=30.0):
     return events
 
 
+def ask(h, body, *, anthropic=False, responses=False, stream=False):
+    """One reply by /v1/chat/completions, /v1/messages or /v1/responses, streamed or not: -> (reasoning, answer, the calls the client gets, finish_reason in the chat words).  Every call it is told of must
+    be whole: it cannot take back a piece of one that is not run, and a client that closes a cut JSON by itself would run it."""
+    if responses:
+        body = {"input": body["messages"][-1]["content"], "tools": [{"type": "function", **t["function"]} for t in body.get("tools", ())], **({"max_output_tokens": body["max_tokens"]} if "max_tokens" in body else {})}
+        events = post_sse(f"{h.base}/v1/responses", body) if stream else []
+        r = events[-1]["response"] if stream else post_json(f"{h.base}/v1/responses", body)
+        text = lambda kind: "".join(c["text"] for o in r["output"] if o["type"] == kind for c in o.get("content") or o.get("summary") or ())
+        calls = [(o["name"], json.loads(o["arguments"])) for o in r["output"] if o["type"] == "function_call"]
+        if stream:                                                   # ... and the pieces say what the whole says
+            assert "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta") == text("message"), events
+            assert [e["item"]["name"] for e in events if e["type"] == "response.output_item.added" and e["item"]["type"] == "function_call"] == [n for n, _ in calls], events
+        return text("reasoning"), text("message"), calls, "length" if r["status"] == "incomplete" else "tool_calls" if calls else "stop"
+    if anthropic:
+        body = {"max_tokens": 4000, **body, "tools": [{"name": t["function"]["name"], "input_schema": t["function"]["parameters"]} for t in body.get("tools", ())]}
+        blocks, stop = [], None
+        if stream:
+            for e in post_sse(f"{h.base}/v1/messages", body):
+                if e["type"] == "content_block_start":
+                    blocks.append([e["content_block"]["type"], e["content_block"].get("name"), ""])
+                elif e["type"] == "content_block_delta":
+                    d = e["delta"]
+                    blocks[e["index"]][2] += d.get("text") or d.get("thinking") or d.get("partial_json") or ""
+                elif e["type"] == "message_delta":
+                    stop = e["delta"]["stop_reason"]
+        else:
+            r = post_json(f"{h.base}/v1/messages", body)
+            blocks, stop = [[b["type"], b.get("name"), b.get("text") or b.get("thinking") or json.dumps(b.get("input"))] for b in r["content"]], r["stop_reason"]
+        text = lambda kind: "".join(t for k, _, t in blocks if k == kind)
+        return text("thinking"), text("text"), [(n, json.loads(t)) for k, n, t in blocks if k == "tool_use"], {"end_turn": "stop", "tool_use": "tool_calls", "max_tokens": "length"}[stop]
+    if not stream:
+        ch = post_json(f"{h.base}/v1/chat/completions", body)["choices"][0]
+        m = ch["message"]
+        return m.get("reasoning_content") or "", m["content"] or "", [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in m.get("tool_calls") or ()], ch["finish_reason"]
+    said, calls, finish = {"reasoning_content": "", "content": ""}, [], None
+    for e in post_sse(f"{h.base}/v1/chat/completions", body):
+        ch = e["choices"][0]
+        finish = ch.get("finish_reason") or finish
+        for k in said:
+            said[k] += ch["delta"].get(k) or ""
+        for c in ch["delta"].get("tool_calls") or ():
+            if c["index"] == len(calls):
+                calls.append(["", ""])
+            calls[c["index"]][0] += c["function"].get("name") or ""
+            calls[c["index"]][1] += c["function"].get("arguments") or ""
+    return *said.values(), [(n, json.loads(t)) for n, t in calls], finish
+
+
+WAYS = [{"stream": stream, **api} for api in ({}, {"anthropic": True}, {"responses": True}) for stream in (False, True)]
+
+
 class Harness:
-    def __init__(self, tmp: Path, scripts: list[str], *, cfg_extra: dict | None = None, extra_args: list | None = None, model_file_name: str = "NemoChonk-Nano-95B-A7B-Ultra.strata", env: dict | None = None):
+    def __init__(self, tmp: Path, scripts: list, *, cfg_extra: dict | None = None, extra_args: list | None = None, model_file_name: str = "NemoChonk-Nano-95B-A7B-Ultra.strata", env: dict | None = None):
         self.env = env or {}
         self.tmp = tmp
         self.tok_dir = tmp / "tok"
         self.tok = small_tokenizer(self.tok_dir)
         self.record_path = tmp / "gens.log"
         script_path = tmp / "scripts.json"
-        script_path.write_text(json.dumps([self.tok.encode(s, parse_special=True) for s in scripts]), encoding="utf-8")
+        script_path.write_text(json.dumps([self.encode(s) for s in scripts]), encoding="utf-8")
         mock = TERMINAL / "tools" / "nemochonk_mock_engine.py"
         if os.name == "nt":
             self.exe = tmp / "strata-nemochonk.bat"
@@ -161,6 +212,15 @@ class Harness:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
 
+    def encode(self, script):
+        """What the engine writes: the tags are the model's control tokens; in a tuple, every other piece is typed in ordinary letters, as the model quotes one."""
+        return [i for n, piece in enumerate((script,) if isinstance(script, str) else script) for i in self.tok.encode(piece, parse_special=not n % 2)]
+
+    def log(self):
+        """What the server printed (it is stopped)."""
+        self.proc.terminate()
+        return self.proc.communicate(timeout=10)[0]
+
     def gens(self):
         """The GEN lines the engine got: [(head words, prompt text, prompt ids)]."""
         out = []
@@ -184,16 +244,35 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertEqual((ids[0], ids[1]), (1, 36))                                   # <s>, [MODEL_SETTINGS]: control ids, not text
             self.assertEqual(head[:1], ["GEN"])
             self.assertEqual(head[2:4], ["temperature=1.0", "min_p=0.005"])               # temperature 1.0, top_p 1.0 (off), min_p 0.005: the card; no penalty key
-            self.assertEqual(len(head), 5)
-            self.assertTrue(head[4].startswith("seed="))
-            self.assertTrue(1 <= int(head[4].split("=", 1)[1]) < 0x7fffffff)
+            self.assertRegex(" ".join(head[4:]), r"^seed=[1-9][0-9]*$")                   # none asked for: drawn by the server
             # a request's own sampling replaces the card's
             post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "temperature": 0.2, "top_p": 0.5, "top_k": 7, "min_p": 0.02, "seed": 9})
             self.assertEqual(h.gens()[1][0][2:], ["temperature=0.2", "top_p=0.5", "top_k=7", "min_p=0.02", "seed=9"])
             # temperature 0 is greedy: no temperature key and no random seed
             post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "temperature": 0})
             self.assertNotIn("temperature", " ".join(h.gens()[2][0]))
-            self.assertNotIn("seed=", " ".join(h.gens()[2][0]))
+            self.assertNotIn("seed", " ".join(h.gens()[2][0]))
+
+    def test_a_seed_is_drawn_when_the_request_names_none(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["a" + EOS] * 5) as h:
+            for extra in ({}, {}, {"seed": -1}, {"seed": 0}, {"seed": 7}):
+                post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], **extra})
+            seeds = [[int(w[5:]) for w in head if w.startswith("seed=")] for head, _prompt, _ids in h.gens()]
+            self.assertEqual([len(s) for s in seeds], [1] * 5)
+            self.assertEqual(seeds[3:], [[0], [7]])
+            drawn = {s for (s,) in seeds[:3]}
+            self.assertEqual(len(drawn), 3)
+            self.assertTrue(all(0 < s < 2 ** 31 for s in drawn), drawn)
+
+    def test_keep_past_reasoning_false_leaves_the_thinking_of_earlier_turns_out(self):
+        scripts = ["[THINK]A plan.[/THINK]Four." + EOS, "Five." + EOS]
+        first = {"role": "user", "content": "2+2?"}
+        for keep in (True, False):
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts, cfg_extra={} if keep else {"keep_past_reasoning": False}) as h:
+                answer = post_json(f"{h.base}/v1/chat/completions", {"messages": [first]})["choices"][0]["message"]
+                self.assertEqual(answer.get("reasoning_content"), "A plan.")
+                post_json(f"{h.base}/v1/chat/completions", {"messages": [first, {"role": "assistant", "content": answer["content"]}, {"role": "user", "content": "plus 1?"}]})
+                self.assertIn("[INST]2+2?[/INST]" + ("[THINK]A plan.[/THINK]" if keep else "") + "Four.</s>[INST]plus 1?[/INST]", h.gens()[1][1])
 
     def test_reasoning_becomes_reasoning_content_in_every_effort(self):
         script = "[THINK]Plan: no tools.[/THINK]The answer is 4." + EOS
@@ -371,6 +450,143 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertEqual(ch["message"].get("reasoning_content", "").strip(), "Two lookups.")
             self.assertEqual([json.loads(c["function"]["arguments"]) for c in ch["message"]["tool_calls"]], [{"city": "Paris"}, {"city": "Rome", "days": 2}])
             self.assertEqual(len({c["id"] for c in ch["message"]["tool_calls"]}), 2)
+
+    def test_what_is_no_call_and_no_tag_comes_out_as_the_model_wrote_it_by_every_api(self):
+        """Quoted tags, calls that cannot be read, calls of unknown tools and the call forms of other models: the exact text, never run and never lost; a good call beside them is run."""
+        sunny, bad = ("get_weather", {"city": "Paris", "days": 3}), '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris" "days": 3}'
+        unknown = '[TOOL_CALLS]get_time[ARGS]{"a":1,  "b": "[/THINK] [TOOL_CALLS]get_weather[ARGS]{}"}'
+        hermes, invoke = '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>', '<invoke name="get_weather"><parameter name="city">Paris</parameter></invoke>'
+        cases = ((("[THINK]r ", "[/THINK]", " r[/THINK]`", "[THINK]", "` opens, `", "[/THINK]", "` closes, ", CALL, " calls."), "r [/THINK] r", f"`[THINK]` opens, `[/THINK]` closes, {CALL} calls.", []),
+                 (("", "[THINK]", " opens the thinking."), "", "[THINK] opens the thinking.", []),
+                 ("[THINK]r[/THINK]`[THINK]` opens, `[/THINK]` closes.", "r", "`[THINK]` opens, `[/THINK]` closes.", []),
+                 ('[THINK]r[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "New\n\tYork City"}', "r", "", [("get_weather", {"city": "New\n\tYork City"})]),
+                 (f"[THINK]r[/THINK]I look. {bad}", "r", f"I look. {bad}", []),
+                 (f"[THINK]r[/THINK]{CALL}{bad}", "r", bad, [sunny]),
+                 (f"[THINK]r[/THINK]As in {unknown}.", "r", f"As in {unknown}.", []),
+                 (f"[THINK]r[/THINK]As in\n{hermes}\n{invoke}", "r", f"As in\n{hermes}\n{invoke}", []))
+        scripts = [s + EOS if isinstance(s, str) else (*s[:-1], s[-1] + EOS) for s, *_ in cases]
+        body = {"messages": [{"role": "user", "content": "go"}], "tools": TOOLS}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [s for s in scripts for _ in range(len(WAYS) + 2)]) as h:
+            for script, reasoning, answer, calls in cases:
+                for way in WAYS:
+                    self.assertEqual(ask(h, body, **way), (reasoning, answer, calls, "tool_calls" if calls else "stop"), (script, way))
+                raw = {"prompt": "go", "max_tokens": 4000}           # /v1/completions: all of it, the tags too
+                text = script if isinstance(script, str) else "".join(script)
+                self.assertEqual(post_json(f"{h.base}/v1/completions", raw)["choices"][0]["text"], text, script)
+                self.assertEqual("".join(e["choices"][0]["text"] for e in post_sse(f"{h.base}/v1/completions", raw)), text, script)
+
+    def test_every_api_gives_the_same_calls_streamed_or_not(self):
+        """A call that cannot be read is never announced beside the good one, and a draft of a call left open in the thinking does not take the answer into its arguments."""
+        sunny, open_ = ("get_weather", {"city": "Paris", "days": 3}), '[TOOL_CALLS]get_weather[ARGS]{"city": "Par'
+        bad = '[TOOL_CALLS]get_weather[ARGS]{"city": "see C:\\src\\app\\nThe folder"}'
+        code = '[TOOL_CALLS]get_weather[ARGS]{"city": "x = 1\nprint(\'a\\nb\')"}'
+        cases = ((f"{bad}{CALL}", "", bad, [sunny]),
+                 (f"{CALL}{code}", "", code, [sunny]),
+                 (f"[THINK]plan {open_}[/THINK]{CALL}", f"plan {open_}", "", [sunny]),
+                 (f"[THINK]plan {open_}[/THINK]The answer.", f"plan {open_}", "The answer.", []),
+                 (f"{open_}{CALL}", "", open_, [sunny]),
+                 (("[THINK]plan [TOOL_CALLS]get_weather[ARGS]{\"city\": \"the tag ", "[/THINK]", " closes\" oops} and more[/THINK]Four."), 'plan [TOOL_CALLS]get_weather[ARGS]{"city": "the tag [/THINK] closes" oops} and more', "Four.", []),
+                 (f"[THINK]plan {CALL} and more[/THINK]Four.", "plan  and more", "Four.", [sunny]),
+                 (f"[THINK]a[/THINK]{CALL}\n    x = 1", "a", "    x = 1", [sunny]),
+                 ('[TOOL_CALLS]\n[{"name": "get_weather", "parameters": {"city": "Paris", "days": 3}}]', "", "", [sunny]),
+                 ("[THINK]a[/THINK][/THINK]b", "a", "b", []))
+        scripts = [s + EOS if isinstance(s, str) else (*s[:-1], s[-1] + EOS) for s, *_ in cases]
+        body = {"messages": [{"role": "user", "content": "go"}], "tools": TOOLS}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [s for s in scripts for _ in WAYS]) as h:
+            for script, reasoning, answer, calls in cases:
+                for way in WAYS:
+                    self.assertEqual(ask(h, body, **way), (reasoning, answer, calls, "tool_calls" if calls else "stop"), (script, way))
+
+    def test_a_call_that_cannot_be_read_is_marked_in_the_reply_and_in_the_log(self):
+        bad, body = '[TOOL_CALLS]get_weather[ARGS]{"city": x}', {"messages": [{"role": "user", "content": "go"}], "tools": TOOLS}
+        quoted = (f"[THINK]I name [TOOL_CALLS]get_weather[ARGS][/THINK]{bad} The tag ", "[TOOL_CALLS]", " opens a call." + EOS)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [f"ok {bad}" + EOS, f"{CALL}{bad}" + EOS, quoted, CALL.replace("3", "3,") + EOS, CALL]) as h:
+            for want in ("stop", "tool_calls", "stop"):
+                r = post_json(f"{h.base}/v1/chat/completions", body)
+                self.assertEqual((r["choices"][0]["finish_reason"], r["strata_unread_tool_markup"]), (want, {"reason": "unreadable", "chars": len(bad), "calls": 1}))
+            self.assertEqual(ask(h, body)[2], [("get_weather", {"city": "Paris", "days": 3})])
+            r = post_json(f"{h.base}/v1/chat/completions", {**body, "max_tokens": 20})
+            self.assertEqual((r["choices"][0]["finish_reason"], r["choices"][0]["message"].get("tool_calls")), ("length", None))
+            self.assertTrue(CALL.startswith(r["choices"][0]["message"]["content"]))
+            self.assertEqual(r["strata_unread_tool_markup"], {"reason": "cut_off", "chars": len(r["choices"][0]["message"]["content"])})
+            log = h.log()
+        self.assertEqual(log.count("1 tool call(s) not run, given back as the text the model wrote (get_weather: its arguments are not JSON)"), 3, log)
+        self.assertIn("1 tool call argument(s) repaired: get_weather: a comma before a closing bracket", log)
+        self.assertIn("the reply reached max tokens inside a tool call (get_weather): it is not run", log)
+
+    def test_a_raw_completion_starts_with_bos_once(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS]) as h:
+            for n, prompt in enumerate(("[INST]go[/INST]", "<s>[INST]go[/INST]")):
+                r = post_json(f"{h.base}/v1/completions", {"prompt": prompt, "max_tokens": 9})
+                self.assertEqual(h.gens()[n][1], "<s>[INST]go[/INST]")
+                self.assertEqual(h.gens()[n][2][:2], [1, 3])
+                self.assertEqual(r["usage"]["prompt_tokens"], len(h.gens()[n][2]))
+
+    def test_the_thinking_is_closed_in_time_whatever_max_tokens(self):
+        """answer_room (on by default) for a small max_tokens too: a reply of thinking alone is no answer."""
+        endless, body = "[THINK]" + "still on it, " * 60, {"messages": [{"role": "user", "content": "go"}], "max_tokens": 64}
+        ways = [(anthropic, stream) for anthropic in (False, True) for stream in (False, True)]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [endless, "Four." + EOS] * len(ways)) as h:
+            for n, (anthropic, stream) in enumerate(ways):
+                self.assertEqual(ask(h, body, anthropic=anthropic, stream=stream), (endless[len("[THINK]"):][:31], "Four.", [], "stop"), (anthropic, stream))
+                (first, prompt, ids), (then, longer, more) = h.gens()[2 * n:]
+                self.assertEqual(longer, prompt + endless[:len("[THINK]") + 31] + "[/THINK]")
+                self.assertEqual((int(first[1]), int(then[1])), (64, 64 - 33))
+                self.assertEqual(more[-1], 35)
+
+    def test_the_models_own_tags_after_the_server_closed_its_thinking(self):
+        """The model closes it too, or opens it again: the tags, and what it goes on thinking, stay out of the answer."""
+        endless, sunny = "[THINK]" + "still on it, " * 60, [("get_weather", {"city": "Paris", "days": 3})]
+        cases = ((["[/THINK]Four."], "", "Four.", []), (["[THINK]once more[/THINK]Four."], "once more", "Four.", []), (["[/THINK]" + CALL], "", "", sunny), ([endless, "[/THINK]Four."], "still on it, ", "Four.", []))
+        body = {"messages": [{"role": "user", "content": "go"}], "tools": TOOLS, "max_tokens": 200}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [x for replies, *_ in cases for _ in WAYS for x in (endless, *replies[:-1], replies[-1] + EOS)]) as h:
+            for replies, more, answer, calls in cases:
+                for way in WAYS:
+                    before = len(h.gens()) if h.record_path.exists() else 0
+                    reasoning, *got = ask(h, body, **way)
+                    gens = h.gens()[before:]
+                    self.assertEqual(got, [answer, calls, "tool_calls" if calls else "stop"], (replies, way))
+                    self.assertTrue(reasoning.startswith("still on it, ") and more in reasoning[len("still on it, " * 7):] and "THINK]" not in reasoning, (replies, way, reasoning))
+                    self.assertEqual(len(gens), 1 + len(replies), (replies, way))         # a thinking opened again is closed in time too
+                    self.assertEqual({len(ids) + int(head[1]) for head, _, ids in gens}, {len(gens[0][2]) + 200})
+
+    def test_a_draft_that_never_ends_leaves_room_for_the_answer(self):
+        """A call begun in the thinking, with a string that is never closed: the thinking is closed all the same, so the reply has an answer.  A long one that does end is run."""
+        draft = '[THINK]Plan. [TOOL_CALLS]get_weather[ARGS]{"city": "'
+        body, long = {"messages": [{"role": "user", "content": "go"}], "tools": TOOLS}, "on and on, " * 90
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), [draft + long * 2, "Four." + EOS] * len(WAYS) + [draft + long + '"}' + EOS] * len(WAYS)) as h:
+            for n, way in enumerate(WAYS):
+                reasoning, *got = ask(h, {**body, "max_tokens": 200}, **way)
+                (first, prompt, ids), (then, longer, more) = h.gens()[2 * n:]
+                self.assertEqual(got, ["Four.", [], "stop"], way)
+                self.assertTrue(("[THINK]" + reasoning).startswith((draft + long)[:100]), (way, reasoning))
+                self.assertTrue(longer.startswith(prompt + (draft + long)[:100]) and more[-1] == 35, (way, longer[-80:]))
+                self.assertEqual(len(ids) + int(first[1]), len(more) + int(then[1]))
+                self.assertGreaterEqual(int(then[1]), 20)
+            for way in WAYS:                                          # it ends some 1030 tokens in, long after the thinking's own 688
+                self.assertEqual(ask(h, {**body, "max_tokens": 1200}, **way), ("Plan. ", "", [("get_weather", {"city": long})], "tool_calls"), way)
+            self.assertEqual(len(h.gens()), 3 * len(WAYS))
+            self.assertEqual(h.log().count("a tool call begun in the thinking has not ended"), len(WAYS))
+
+    def test_a_soft_landing_warns_then_closes_the_thinking_at_the_end_of_a_sentence(self):
+        note, end = "\n\nI have about {} tokens of thinking left: time to finish my plan and get ready to answer.\n\n", "\n\nI have thought about this long enough; time to give my answer."
+        endless, body = "It goes on and on. " * 200, {"messages": [{"role": "user", "content": "go"}], "max_tokens": 2000}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["[THINK]" + endless, endless, "Four." + EOS] * 4,
+                                                                                   cfg_extra={"reasoning_soft_landing": True, "keep_past_reasoning": False}) as h:
+            for n, (anthropic, stream) in enumerate((a, s) for a in (False, True) for s in (False, True)):
+                reasoning, answer, calls, finish = ask(h, body, anthropic=anthropic, stream=stream)
+                gens = h.gens()[3 * n:]
+                before, _, after = reasoning.partition("\n\nI have about ")
+                left = int(after.split()[0])
+                said = note.format(left)
+                self.assertTrue(before.endswith("on.") and endless.startswith(before))
+                self.assertEqual(1488 - left, len(before) + 1)                             # (the [THINK] counts) 1488: max_tokens less the 512 kept for the answer
+                after = reasoning[len(before + said):]
+                self.assertTrue(after.endswith("on." + end) and endless.startswith(after[:-len(end)]))
+                self.assertEqual((answer, calls, finish), ("Four.", [], "stop"))
+                self.assertEqual([g[1] for g in gens], [gens[0][1], f"{gens[0][1]}[THINK]{before}{said}", f"{gens[0][1]}[THINK]{reasoning}[/THINK]"])
+                self.assertEqual({len(g[2]) + int(g[0][1]) for g in gens}, {len(gens[0][2]) + 2000})        # never past max_tokens
+                self.assertTrue(1488 <= len(reasoning) - len(end) + 1 <= 1488 + 74)          # the grace: 5 % of the budget
 
     def test_tool_result_goes_back_in_the_models_spelling(self):
         scripts = [CALL + EOS, "It is sunny in Paris." + EOS]

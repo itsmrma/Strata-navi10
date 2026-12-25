@@ -1450,19 +1450,19 @@ class StrataEngine:
         for line in reversed(wide.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
-                        "line: " + line.strip() + " - please report it at github.com/Niko1221/Strata/issues.")
+                        "line: " + line.strip() + " - please report it on the Issues page of strata-c2-lite (not to Strata).")
         if (self.last_err or "").startswith("fatal GPU error"):    # #4350: the engine ended itself; the next request starts it again
             return ("The graphics card reported a fatal error (" + self.last_err[len("fatal GPU error:"):].strip()[:160] + "), so the engine "
-                    "ended. The next request starts it again. If this repeats, please report it at github.com/Niko1221/Strata/issues "
-                    "with the log.")
+                    "ended. The next request starts it again. If this repeats, please report it "
+                    "on the Issues page of strata-c2-lite (not to Strata), with the log.")
         rc = self.exit_code()
         if rc is not None and rc >= 0 and not engine_crashed(rc) and self.last_err:  # its own last words on stdout: they say why
-            return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
-                    "github.com/Niko1221/Strata/issues with the log.")
+            return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it "
+                    "on the Issues page of strata-c2-lite (not to Strata), with the log.")
         last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
         if rc is not None and rc >= 0 and not engine_crashed(rc) and last:          # it ended by itself: its own last words say why (#215)
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
-                    "report it at github.com/Niko1221/Strata/issues with the log.")
+                    "report it on the Issues page of strata-c2-lite (not to Strata), with the log.")
         card = next((x.strip() for x in reversed(tail.splitlines())
                      if re.search(r"out of memory", x, re.I) and re.search(r"cuda|hip|vram|gpu|graphics", x, re.I)), "")
         if card and rc != -9:                             # #5078: the engine aborted on a card that was full: not a RAM story, and no dmesg to read
@@ -1482,17 +1482,17 @@ class StrataEngine:
         windows = sys.platform == "win32"
         if rc != -9 and not ram_in_log and engine_crashed(rc):
             return ("The engine crashed (" + engine_exit_words(rc) + "). That is a fault in the engine itself, not a lack of memory: closing other "
-                    "programs or choosing a smaller model will not help. Please report it at github.com/Niko1221/Strata/issues with the engine log"
+                    "programs or choosing a smaller model will not help. Please report it on the Issues page of strata-c2-lite (not to Strata), with the engine log"
                     + (" and the Application error entry of Windows Event Viewer (Windows Logs, Application: the faulting module and offset)."
                        if windows else "."))
         if not windows and rc == -int(signal.SIGABRT) and not ram_in_log:  # an abort without memory evidence does not explain the cause
             return ("The engine aborted (" + engine_exit_words(rc) + "). Check the engine log "
-                    "for the cause. If it repeats, please report it at "
-                    "github.com/Niko1221/Strata/issues with the engine log.")
+                    "for the cause. If it repeats, please report it "
+                    "on the Issues page of strata-c2-lite (not to Strata), with the engine log.")
         if windows and not ram_in_log:
             return ("The engine ended and Windows gave no exit status, so the cause is not known. It is not known to be a memory problem: "
-                    "Windows slows down when it runs short of memory, it does not end programs. If it repeats, please report it at "
-                    "github.com/Niko1221/Strata/issues with the engine log and the Application error entry of Windows Event Viewer "
+                    "Windows slows down when it runs short of memory, it does not end programs. If it repeats, please report it "
+                    "on the Issues page of strata-c2-lite (not to Strata), with the engine log and the Application error entry of Windows Event Viewer "
                     "(Windows Logs, Application: the faulting module and offset).")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
@@ -1786,9 +1786,9 @@ class StrataEngine:
                 keys += f" min_p={float(mp)!r}"
             seed = sampling.get("seed")
             sampled = isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0
-            if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
+            if isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0:
                 keys += f" seed={seed}"
-            elif sampled and (seed is None or (isinstance(seed, int) and not isinstance(seed, bool) and seed <= 0)):
+            elif sampled and (seed is None or (isinstance(seed, int) and not isinstance(seed, bool) and seed < 0)):
                 keys += f" seed={secrets.randbelow(0x7fffffff - 1) + 1}"
             predict = sampling.get("strata_predict")                            # a predicted output (OpenAI `prediction`): the engine's speculative decoding is greedy only, so a sampled request does not carry it
             if "temperature=" not in keys and isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
@@ -3734,8 +3734,8 @@ class StrataEngine:
         """#481: end an engine that lost step with the server (its main thread waits for a command the server never
         sends), so the next request starts it again: killed now, its GPU and RAM go back with the process."""
         self.silent_note = ("The engine and the server lost step (issue #481; a very slow PC can raise "
-                            "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please add "
-                            "the end of the engine log to github.com/Niko1221/Strata/issues/481.")
+                            "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please report it "
+                            "on the Issues page of strata-c2-lite (not to Strata), with the end of the engine log.")
         self.ended = True                               # not alive from now: the next request restarts it
         proc = self.proc
         try:
@@ -5537,6 +5537,7 @@ class Service:
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.any_model: bool = os.environ.get("STRATA_ANY_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.opencc = None                            # opt-in OpenCC output filter converter (--opencc / config "opencc" / $STRATA_OPENCC / opencc.txt)
+        self.keep_past_reasoning = True               # the config's "keep_past_reasoning": false = an earlier turn has only the thinking the client sends back, as in llama.cpp
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
         try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
             env_budget = os.environ.get("STRATA_INKLING_THINKING_BUDGET", "").strip()
@@ -7675,6 +7676,8 @@ class Service:
 
     def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
         """A finished reply's thinking, kept by its answer for _restore_reasoning, with the decoded end of its prompt."""
+        if not self.keep_past_reasoning:
+            return
         key = self._answer_key(content, calls)
         if key and not reasoning and thinking:
             print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
@@ -7848,7 +7851,8 @@ class Service:
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
         think_budget = thinking or self.inkling
         budget = raw_budget if raw else (self.reasoning_budget(sampling, announce=True) if think_budget else None)
-        room_cap = INKLING_ROOM_MIN_CAP if self.inkling else ANSWER_ROOM_MIN_CAP     # Inkling: whatever max_tokens, the answer keeps its share
+        # Inkling, NemoChonk: whatever max_tokens, the answer keeps its share
+        room_cap = INKLING_ROOM_MIN_CAP if self.inkling or getattr(self, "nemochonk", False) else ANSWER_ROOM_MIN_CAP
         if not raw and think_budget and not budget and self.answer_room and max_new and max_new >= room_cap:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
             # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
@@ -7869,6 +7873,12 @@ class Service:
                           f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
         landing = soft_landing_plan(budget, max_new) if (not raw and thinking and self.reasoning_soft_landing) else None
+        # NemoChonk: the tokens of a call begun inside the thinking are none of it (`thought`): it is run once it is whole, and may take the answer's room.
+        # But one that never ends (a string it forgot to close), or a thinking that goes on after a long one, would leave no answer: from this token of the
+        # reply on (128 are left, fewer when max_tokens is small) the thinking is closed whatever `thought` says.
+        last_room = lambda left: min(ANSWER_RESERVE_MIN, left // 2) // 4
+        close_at = max_new - last_room(max_new) if budget and max_new and getattr(self, "nemochonk", False) else 0
+        drafted = 0                                     # the tokens of such calls that turned out to be thinking, once `thought` has them
         noted = False                                   # the landing note was written
         parser = RawCompletionParser(thinking) if raw else self.parser_cls(
                                  thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
@@ -7894,6 +7904,12 @@ class Service:
                     think_end_special_id = te_special[0]
             except Exception:                           # noqa: BLE001
                 think_end_special_id = None
+        nemochonk_tag_ids = None
+        if getattr(self, "nemochonk", False) and hasattr(parser, "feed_token"):
+            # NemoChonk writes its tags as control tokens; the same letters in ordinary tokens are an answer that quotes one
+            tags = [self.tok.encode(tag, parse_special=True) for tag in nemochonk_dialect.TAGS]
+            if all(len(x) == 1 for x in tags):
+                nemochonk_tag_ids = {x[0] for x in tags}
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -7975,6 +7991,12 @@ class Service:
         rate = collections.deque(maxlen=32) if par else self.rate
         request_id = uuid.uuid4().hex[:12]
         setattr(cancel, "_strata_request_id", request_id)
+        asked, temp = (sampling or {}).get("seed"), (sampling or {}).get("temperature")
+        if getattr(self, "nemochonk", False) and isinstance(temp, (int, float)) and temp > 0 and (asked is None or (isinstance(asked, int) and asked < 0)):
+            # NemoChonk's engine takes seed 42 when it is given none: the same request sent twice used to get the same reply, so a client that tried again met the
+            # same failure.  A request that names no seed (or -1) gets one of its own, as in llama.cpp; it is printed here, so a reply can be made again.
+            sampling = {**sampling, "seed": int.from_bytes(os.urandom(4), "big") >> 1 or 1}
+            print(f"[strata] request {request_id}: seed {sampling['seed']} (drawn: the request named none)", flush=True)
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
@@ -8086,7 +8108,8 @@ class Service:
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         was_banned_step = ban_next_one
                         ban_next_one = False
-                        held = hold_end is not None and budget is not None and not was_banned_step
+                        held = (hold_end is not None and budget is not None and not was_banned_step
+                                and (wraps == 0 or parser.state == "reasoning" or getattr(parser, "reasoning_now", False)))
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
                             pass_sampling[HOLD_KEY] = (max(1, int(budget) + (landing[1] if landing else 0) - thought),
@@ -8161,9 +8184,14 @@ class Service:
                                     evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
                                 elif think_end_special_id is not None:
                                     evs = cut(parser.feed_token(piece, is_special=(t == think_end_special_id)))
+                                elif nemochonk_tag_ids is not None:
+                                    evs = cut(parser.feed_token(piece, is_special=(t in nemochonk_tag_ids)))
                                 else:
                                     evs = cut(parser.feed(piece))
                                 self._note(n, evs, st, rate)
+                                if getattr(parser, "writing", ""):          # NemoChonk
+                                    with self.status_lock:
+                                        st["phase"], st["tool"] = f"writing a tool call: {parser.writing}", parser.writing
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
@@ -8179,23 +8207,6 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
-                                    thought += 1
-                                    # at a clean point: no tag held back, no character split across tokens
-                                    if parser.clean and not detok.pending():
-                                        if landing is None:
-                                            if thought >= budget:
-                                                wrap = True
-                                                break
-                                        else:
-                                            # soft landing: at the end of a sentence, or once the grace is spent
-                                            ended = landing_sentence_end(ltail)
-                                            if thought >= budget and (ended or thought >= budget + landing[1]):
-                                                wrap = True
-                                                break
-                                            if not noted and thought >= landing[0] and ended:
-                                                note = True
-                                                break
                                 if (not raw and self.reasoning_loop_recovery and not recovery_count
                                         and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
                                         and n >= next_loop_check and parser.clean and not parser.pending
@@ -8219,6 +8230,36 @@ class Service:
                                             loop_wrap = True
                                             wrap = True
                                             break
+                                if getattr(parser, "drafted", 0) > drafted:
+                                    thought, drafted = thought + parser.drafted - drafted, parser.drafted
+                                if budget and 0 < close_at <= n and getattr(parser, "draft", False) and not detok.pending():
+                                    print(f"[strata] a tool call begun in the thinking has not ended at {n} of max_tokens {max_new}: it is kept as reasoning, "
+                                          "so the answer has room", flush=True)
+                                    for ev in cut(parser.drop_draft()):
+                                        yield "event", ev
+                                    thought, drafted = thought + parser.drafted - drafted, parser.drafted
+                                    wrap = True
+                                    break
+                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
+                                    thought += 1
+                                    # at a clean point: no tag held back, no character split across tokens
+                                    if parser.clean and not detok.pending():
+                                        if 0 < close_at <= n:
+                                            wrap = True
+                                            break
+                                        if landing is None:
+                                            if thought >= budget:
+                                                wrap = True
+                                                break
+                                        else:
+                                            # soft landing: at the end of a sentence, or once the grace is spent
+                                            ended = landing_sentence_end(ltail)
+                                            if thought >= budget and (ended or thought >= budget + landing[1]):
+                                                wrap = True
+                                                break
+                                            if not noted and thought >= landing[0] and ended:
+                                                note = True
+                                                break
                                 if force:
                                     # Muse's parser may rescue a bogus partial call from its reasoning channel; only a
                                     # complete tool_call means the model really wrote its own call and the force is done.
@@ -8487,6 +8528,10 @@ class Service:
                                 thought = 0
                                 if wraps >= 2 and not force:
                                     opener = INKLING_ANSWER_OPENER
+                            elif budget and not raw and getattr(self, "nemochonk", False):
+                                # NemoChonk too may open its thinking again ([THINK]): a quarter of what is left for that, the rest for the answer
+                                budget = st["thinking_budget"] = max(1, (max_new - n) // 4)
+                                thought, close_at = 0, max_new - last_room(max_new - n)
                             else:
                                 budget = st["thinking_budget"] = None
                             text = ((getattr(parser, "wrap_up_for_force", None) if force else None)
@@ -8519,6 +8564,8 @@ class Service:
                                       ": no sentence ended within the grace") + " (reasoning_soft_landing)"
                                      if landing else ""),
                                   flush=True)
+                        if getattr(self, "nemochonk", False):
+                            landing = None              # (the plan was made for the first budget)
                         parser._force_think_end = bool(wrap)
                         try:
                             for t in extra:
@@ -8708,6 +8755,13 @@ class Service:
         if getattr(parser, "notes", None):
             self.totals["tool_args_repaired"] = self.totals.get("tool_args_repaired", 0) + len(parser.notes)
             print(f"[strata] {len(parser.notes)} tool call argument(s) repaired: {'; '.join(sorted(set(parser.notes)))}", flush=True)
+        broken_calls = getattr(parser, "broken_calls", None) or []
+        if broken_calls:                                # NemoChonk: a call that cannot be read is never lost
+            with self.status_lock:
+                self.totals["tool_calls_unread"] = self.totals.get("tool_calls_unread", 0) + len(broken_calls)
+            print(f"[strata] {len(broken_calls)} tool call(s) not run, given back as the text the model wrote ({'; '.join(broken_calls[:5])})", flush=True)
+        if getattr(parser, "cut_call", ""):
+            print(f"[strata] the reply reached max tokens inside a tool call ({parser.cut_call}): it is not run", flush=True)
         missing_req = getattr(parser, "missing_required", None) or []
         if missing_req:
             self.totals["tool_calls_missing_required"] = self.totals.get("tool_calls_missing_required", 0) + len(missing_req)
@@ -8742,7 +8796,7 @@ class Service:
         else:
             prompt_total = None
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
-                "timings": timings, "reasoning_tokens": thinking_n,
+                "timings": timings, "reasoning_tokens": thinking_n + getattr(parser, "drafted", 0),
                 "reasoning_recoveries": recovery_count}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
@@ -8760,7 +8814,12 @@ class Service:
             # strata_unread_tool_markup (GUI-C-1116 reads it): the reply the client got ends in tool-call markup that is
             # no call and is not one of strata_rejected_tool_calls' (a declared name's block that does not read, a cut one)
             text = hold.reply_text()
-            tail_markup = dead_markup_tail(text)
+            tail_markup = None
+            if not getattr(self, "nemochonk", False):
+                tail_markup = dead_markup_tail(text)
+            elif broken_calls or getattr(parser, "cut_call", ""):       # its calls have their own form: a `<tool_call>` at the end of its answer is a quoted one (a broken call inside the thinking: chars 0)
+                done["unread_tool_markup"] = {"reason": "unreadable" if broken_calls else "cut_off", "chars": min(parser.unread_chars, len(text)),
+                                              **({"calls": len(broken_calls)} if broken_calls else {})}
             if tail_markup is not None:
                 said = {e["name"] for e in rejected}
                 if not said.intersection(markup_names(text[tail_markup[0]:])):
@@ -10506,6 +10565,9 @@ def make_handler(svc: Service):
             thinking = thinking and prompt.rfind("<think>") > prompt.rfind(THINK_END)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             ids = svc.tok.encode(prompt, parse_special=True)
+            bos = svc.tok.encode("<s>", parse_special=True) if getattr(svc, "nemochonk", False) else []
+            if len(bos) == 1 and ids[:1] != bos:
+                ids = bos + ids                         # NemoChonk: a prompt starts with <s>, as in llama.cpp (but one that has it already gets no second one)
             try:
                 max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0
             except (TypeError, ValueError):
@@ -12334,6 +12396,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
     svc.answer_room = cfg.get("answer_room") is not False
+    if cfg.get("keep_past_reasoning") is not None and not isinstance(cfg["keep_past_reasoning"], bool):
+        raise SystemExit(f"[strata] config \"keep_past_reasoning\" must be true or false, not {cfg['keep_past_reasoning']!r}")
+    svc.keep_past_reasoning = cfg.get("keep_past_reasoning") is not False   # opt-out, on by default (_restore_reasoning)
     svc.config_output_cap = max_tokens_from_config(cfg)  # a bad cap refuses to start instead of quietly vanishing
     if svc.inkling:                                     # #7043: a cap on the pictures the CPU picture reader gets (the reader the run config names, else CUDA and cpu), its own setting, 0 = off
         svc.inkling_cfg = cfg
@@ -12494,6 +12559,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")
     import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
+    # the Contour C2-Lite GGUF's own template takes a system message where it stands, and the results in the order of the calls
+    _frontend.LATE_SYSTEM_AS_IS = _frontend.RESULTS_BY_CALL = getattr(svc.template, "_gguf_template", False) is True
     rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")

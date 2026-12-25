@@ -106,11 +106,15 @@ class ChatTemplate:
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         template_source = self.source
         self.native_json_schema = False          # NemoChonk: the pack's pinned template, extended to write a response schema into `[MODEL_SETTINGS]` (serve/nemochonk_dialect.py)
+        self._gguf_template = False              # NemoChonk: the template of the Contour C2-Lite GGUF, used as it is, as llama.cpp does
         if self._is_nemochonk:
             from serve import nemochonk_dialect as _nd
             patched = _nd.pinned_template(self.source)
             if patched is not None:
                 template_source, self.native_json_schema = patched, True
+            self._gguf_template = _nd.is_gguf_template(self.source)
+            if self._gguf_template:
+                self.native_json_schema = True
         self.template = env.from_string(template_source)
         self.caps = self._detect_caps()
         self.writes_strings_as_is = self._probe_strings_as_is()
@@ -121,7 +125,7 @@ class ChatTemplate:
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
         messages = [m for i, m in enumerate(messages)
-                    if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
+                    if i == len(messages) - 1 or self._gguf_template or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
                                                       and not m.get("content_blocks")
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls")
@@ -140,7 +144,12 @@ class ChatTemplate:
             from serve import nemochonk_dialect
             schema = (kwargs or {}).get("json_schema")
             kwargs = nemochonk_dialect.template_kwargs({k: v for k, v in (kwargs or {}).items() if k != "json_schema"})
-            if self.native_json_schema:                          # the pinned template: consecutive turns merged, tools in mistral_common's wrapped form, the response schema in the settings block
+            if self._gguf_template:                              # the GGUF's own template merges the turns and writes the settings itself; it only needs the call arguments and the tools in its form
+                messages = nemochonk_dialect.canonicalize_calls(messages)
+                tools = nemochonk_dialect.gguf_tools(tools)
+                if schema is not None:
+                    kwargs["json_schema"] = schema
+            elif self.native_json_schema:                        # the pinned template: consecutive turns merged, tools in mistral_common's wrapped form, the response schema in the settings block
                 messages = nemochonk_dialect.prepare_messages(messages)
                 tools = nemochonk_dialect.canonical_tools(tools)
                 settings = nemochonk_dialect.settings_json(kwargs["reasoning_effort"], schema)
@@ -803,11 +812,19 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
     return messages
 
 
+# Set by the server for a template that takes a system message anywhere (the Contour C2-Lite GGUF's): it stays one, as in llama.cpp.
+LATE_SYSTEM_AS_IS = False
+# Set with it: that template puts the results of a turn in the order of its calls, whatever the history lacks.  The ids it sorts by stay in this module, so it is done here.
+RESULTS_BY_CALL = False
+
+
 def _late_system_to_user(messages: list[dict]) -> list[dict]:
     """The chat template takes a system message only at the start ("System message must be at the beginning").
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
     merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
+    if LATE_SYSTEM_AS_IS:
+        return messages
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
@@ -961,6 +978,25 @@ def _name_tool_results(messages: list[dict]) -> None:
             m["name"] = named[0]
 
 
+def _results_by_call(messages: list[dict]) -> None:
+    """RESULTS_BY_CALL: each run of results in the order of the calls made since the run before it (assistant turns in a row are one turn), those that answer none of them last, as received."""
+    calls: list = []
+    i = 0
+    while i < len(messages):
+        role, j = messages[i]["role"], i + 1
+        if role == "assistant":
+            if not i or messages[i - 1]["role"] != "assistant":
+                calls = []
+            calls += [c.get("_call_id") for c in messages[i].get("tool_calls") or []]
+        elif role == "tool":
+            while j < len(messages) and messages[j]["role"] == "tool":
+                j += 1
+            ids = calls
+            messages[i:j] = sorted(messages[i:j], key=lambda m: ids.index(m["_call_id"]) if m.get("_call_id") and m["_call_id"] in ids else len(ids))
+            calls = []
+        i = j
+
+
 def _order_chat_tool_results(messages: list[dict]) -> None:
     """The template pairs results by position, so restore call order while IDs are still available.
 
@@ -968,6 +1004,8 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
     received order. IDs are private to this conversion and never reach the template.
     """
     _name_tool_results(messages)
+    if RESULTS_BY_CALL:
+        _results_by_call(messages)
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
@@ -4334,18 +4372,19 @@ class Ling32OutputParser(OutputParser):
 
 class NemochonkOutputParser(JsonOutputParser):
     """The parser for NemoChonk-Nano-95B-A7B: the model writes `[THINK]..[/THINK]` for its reasoning and `[TOOL_CALLS]NAME[ARGS]{json}` for each call (serve/nemochonk_dialect.py).  The
-    dialect splits the stream into reasoning and content chunks and writes a whole call as `<tool_call><function=NAME><arguments>{json}</arguments></function></tool_call>` (the arguments keep
-    their types; parse_tool_call reads that form in recovery mode, which this parser always has on).  The reply starts in the content state: the model opens its own `[THINK]`.
+    dialect splits the stream into reasoning, content and calls (a whole one as `<tool_call><function=NAME><arguments>{json}</arguments></function></tool_call>`: the arguments keep their types;
+    parse_tool_call reads that form in recovery mode, which this parser always has on).  The reply starts in the content state: the model opens its own `[THINK]`.
 
-    EVERY feed reaches OutputParser.feed, empty ones too: OutputParser.finish() flushes a held call by feeding "" (#4701), and a subclass that skips an empty feed leaves a final call as raw content
-    (the community dialect's bug, PR #10138)."""
+    That is the only form of a call.  The text around the calls never reaches OutputParser.feed, which would run a `<tool_call>` or an `<invoke>` the answer only quotes (other models' forms)."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
         from serve import nemochonk_dialect
-        self._dialect = nemochonk_dialect.NemochonkDialect(stream_args=stream_tools)
+        self._dialect = nemochonk_dialect.NemochonkDialect(stream_args=stream_tools, declared=self._callable if self.schemas else None, known=self._callable)
+        self._dialect.repairs = self.notes                           # one list: the server logs what was repaired
+        self.broken_calls = self._dialect.broken                     # "name: why" of the calls that could not be read: they went back as text
         self._live_call: ToolCall | None = None
         self.wrap_up = nemochonk_dialect.WRAP_UP                     # what closes the thinking when its budget is spent
         self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
@@ -4360,61 +4399,78 @@ class NemochonkOutputParser(JsonOutputParser):
         """A clean point to close the thinking at: nothing held in the base parser and no half tag or half call in the dialect."""
         return super().clean and self._live_call is None and not self._dialect.buf and self._dialect.state in ("text", "think")
 
+    @property
+    def writing(self) -> str:
+        """The tool whose call is being written: the call is announced once it is whole, and a long one takes minutes, so the server's status says it meanwhile."""
+        return self._dialect.shown() if self._dialect.state in ("args", "json", "array") else ""
+
+    @property
+    def draft(self) -> bool:
+        """The model is inside a call it began in its thinking: `reasoning_now` says no, and it may never end (a string it forgot to close)."""
+        return self._dialect.draft
+
+    @property
+    def drafted(self) -> int:
+        """The tokens of the calls begun in the thinking that turned out to be thinking."""
+        return self._dialect.drafted
+
+    def drop_draft(self) -> list[Event]:
+        """The server closes the thinking: the open `draft` is part of it."""
+        return self._dispatch(self._dialect.drop_draft())
+
+    def _end_call(self, call: ToolCall) -> Event:
+        missing = [r for r in _tool_params(self.schemas.get(call.name))[1] if isinstance(r, str) and r not in call.arguments]
+        if missing:
+            self.missing_required.append({"name": call.name, "missing": missing})
+        self.lead = True
+        return self._emit_call(call)
+
+    def _whole_call(self, chunk) -> list[Event]:
+        """A whole call of the dialect, as events."""
+        name = self.aliases.get(chunk.name, chunk.name)
+        call = parse_tool_call(chunk.body, self.schemas.get(name), self.notes, recover=True)
+        call.name = name
+        done = self._end_call(call)
+        live = [Event("tool_start", call=call), Event("tool_args", json.dumps(call.arguments, ensure_ascii=False), call=call)] if self.stream_tools else []
+        return live + [done]
+
     def _dispatch(self, chunks: list[tuple[str, object]]) -> list[Event]:
         from serve import nemochonk_dialect
         out: list[Event] = []
-        saw = False
         for kind, chunk in chunks:
-            if kind == "reasoning":
-                out.append(Event("reasoning", chunk))
-            elif kind == "call_open":
-                saw = True
-                raw_name = str(chunk).strip()
-                name = self.aliases.get(raw_name, raw_name)
-                if self._callable(raw_name) or self._callable(name):
-                    self._live_call = ToolCall(name=name, arguments={})
-                    out.append(Event("tool_start", call=self._live_call))
-                else:
-                    self._live_call = None
+            if kind == "call_open":
+                self._live_call = ToolCall(name=self.aliases.get(chunk, chunk), arguments={})
+                out.append(Event("tool_start", call=self._live_call))
             elif kind == "call_args":
-                saw = True
-                if self._live_call is not None and chunk:
-                    out.append(Event("tool_args", chunk, call=self._live_call))
+                out.append(Event("tool_args", chunk, call=self._live_call))
             elif kind == "call_done":
-                saw = True
-                raw_name, raw_json = chunk
-                if self._live_call is not None:
-                    live = self._live_call
-                    self._live_call = None
-                    call = ToolCall(name=live.name, arguments=json.loads(raw_json), id=live.id)
-                    req_fields = ((self.schemas.get(call.name) or {}).get("parameters") or {}).get("required") or []
-                    if req_fields and isinstance(call.arguments, dict):
-                        missing = [r for r in req_fields if r not in call.arguments]
-                        if missing:
-                            self.missing_required.append({"name": call.name, "missing": missing})
-                    self.state, self.lead = "content", True
-                    out.append(self._emit_call(call))
-                else:
-                    out.extend(super().feed(nemochonk_dialect.call_text(raw_name, raw_json)))
-            elif kind == "call_abort":
-                saw = True
-                if self._live_call is not None:
-                    # #211 / #10532: already announced tool_start; leave the unfinished call unexecuted.
-                    self._live_call = None
-                else:
-                    out.extend(super().feed(chunk))
+                live, self._live_call = self._live_call, None
+                out.append(self._end_call(ToolCall(name=live.name, arguments=json.loads(chunk[1]), id=live.id)))
+            elif kind == "call_abort":                                # #211 / #10532: already announced tool_start; leave the unfinished call unexecuted.
+                self._live_call = None
+            elif isinstance(chunk, nemochonk_dialect.WholeCall):
+                out.extend(self._whole_call(chunk))
             else:
-                saw = True
-                out.extend(super().feed(chunk))
-        if not saw:
-            out.extend(super().feed(""))                              # always: a held call / tag of the base parser is looked at on every feed
+                if kind == "content" and self.lead:                   # newlines right after a call
+                    chunk = chunk.lstrip("\n")
+                    self.lead = not chunk
+                if chunk:
+                    out.append(Event(kind, chunk))
         return out
 
     def feed(self, delta: str) -> list[Event]:
         return self._dispatch(self._dialect.feed_channels(delta))
 
+    def feed_token(self, piece: str, *, is_special: bool) -> list[Event]:
+        """One token's text; `is_special`: it is one of the model's own tags.  A tag spelled with ordinary tokens is a quoted one: text."""
+        return self._dispatch(self._dialect.feed_channels(piece, plain=not is_special))
+
     def finish(self, reason: str | None = None) -> list[Event]:
         out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        names = self._dialect.undeclared
+        self.unread, self.unread_names = len(names), [x[:80] for x in names[:5]]
+        self.cut_call = self._dialect.cut                            # the name of the call that max tokens cut
+        self.unread_chars = self._dialect.unread_chars               # how much of the answer is the text of that one and of the broken ones
         return out + super().finish(reason)
 
 

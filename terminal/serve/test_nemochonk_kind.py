@@ -161,19 +161,20 @@ class KindTest(unittest.TestCase):
         self.assertNotIn("seed=", StrataEngine.sampling_keys({}, nemochonk=True))
         self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0}, nemochonk=True))
         self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0.0}, nemochonk=True))
-        # Explicit positive seed is preserved verbatim (both greedy and sampled).
+        # Explicit zero or positive seed is preserved verbatim (both greedy and sampled).
         self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.8, "seed": 12345}, nemochonk=True), " temperature=0.8 seed=12345")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.8, "seed": 0}, nemochonk=True), " temperature=0.8 seed=0")
         self.assertEqual(StrataEngine.sampling_keys({"temperature": 0, "seed": 12345}, nemochonk=True), " seed=12345")
-        # Sampled requests with omitted, 0, or -1 seed receive a fresh positive 31-bit random seed.
+        # Sampled requests with omitted, None, or -1 seed receive a fresh positive 31-bit random seed.
         seen = set()
-        for req in ({"temperature": 1.0}, {"temperature": 0.7, "seed": None}, {"temperature": 1.0, "seed": 0}, {"temperature": 1.0, "seed": -1}):
+        for req in ({"temperature": 1.0}, {"temperature": 0.7, "seed": None}, {"temperature": 1.0, "seed": -1}):
             toks = dict(tok.split("=", 1) for tok in StrataEngine.sampling_keys(req, nemochonk=True).split())
             self.assertIn("seed", toks)
             sv = int(toks["seed"])
             self.assertGreaterEqual(sv, 1)
             self.assertLess(sv, 0x7fffffff)
             seen.add(sv)
-        self.assertGreaterEqual(len(seen), 3)
+        self.assertGreaterEqual(len(seen), 2)
 
     def test_done_line_with_stopped_is_a_cancel(self):
         from serve import server

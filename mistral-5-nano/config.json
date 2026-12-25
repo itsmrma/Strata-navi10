@@ -1,0 +1,39 @@
+{
+  "port": 8080,
+  "context": 262144,
+  "max_tokens": 64000,
+  "reasoning_effort": "",
+  "server": {
+    "model_name": "mistral-5-nano",
+    "mtp": true,
+    "open_browser": false,
+    "answer_room": true,
+    "reasoning_soft_landing": true,
+    "keep_past_reasoning": false,
+    "engine_silence_s": 900,
+    "prevent_sleep": true
+  },
+  "engine_env": {
+    "NCX_CPU_ISA": "avx2",
+    "NCX_CPU_PIN": "1",
+    "NCX_CPU_REST": "1",
+    "NCX_ELASTIC_KV": "1",
+    "NCX_KV_MARGIN_MIB": "128",
+    "NCX_RAM_KEEP_GIB": "1.5",
+    "NCX_SCRATCH_MAX": "16",
+    "NCX_PP_STAGE": "128,512",
+    "NCX_PP_LM_MAX": "32768",
+    "NCX_PP_FRAC": "0.92",
+    "NCX_PP_LM_FRAC": "0.92",
+    "NCX_SPEC_SAMPLED": "1",
+    "NCX_HIP_RDNA1_FP16": "1",
+    "NCX_C2_ASSIST_R": "0.50"
+  },
+  "engine_args": [
+    "--kv", "q8_0",
+    "--tmax", "1024",
+    "--spec", "1",
+    "--dmtp5", "gguf",
+    "--vram-reserve-mib", "192"
+  ]
+}
