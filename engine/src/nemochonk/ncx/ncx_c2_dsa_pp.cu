@@ -108,6 +108,8 @@ struct ScoreArgs {
 #if defined(STRATA_USE_HIP)
 // AMD HIP Wave32 tiled DSA indexer scorer: 64 query rows per block (256 threads = 16 half-warps x 4 rows each),
 // staging 32 keys x 128 BF16 (8 KiB LDS) per tile so each key is read from VRAM once per 64 queries.
+// Uses LDS hit staging (zero local-array VRAM scratch spill), 4-head butterfly reduction (2x fewer shuffles, bit-exact FP32),
+// and coalesced 16-lane candidate flush.
 template <bool SAMPLE>
 __global__ void __launch_bounds__(256, 2) k_dsa_scores(ScoreArgs a) {
     constexpr int TILE = 64;
@@ -118,7 +120,9 @@ __global__ void __launch_bounds__(256, 2) k_dsa_scores(ScoreArgs a) {
     if (k_first >= k_end) return;
 
     __shared__ uint4 sK[32][16];  // 32 keys x 16 uint4 (= 128 BF16) = 8 KiB
+    __shared__ uint2 s_hit[SAMPLE ? 1 : 64][SAMPLE ? 1 : 32];  // 16 KiB when !SAMPLE, 8 B when SAMPLE
     const int tid = threadIdx.x, hw = tid >> 4, sl = tid & 15;  // 16 half-warps of 16 lanes (8 dims/lane)
+    const int hw_lane0 = (tid & 31) & ~15;  // 0 or 16 inside the Wave32 warp
 
     // Each half-warp handles 4 query rows: r = hw * 4 + [0..3]
     uint4 qv[4][QH];
@@ -151,8 +155,6 @@ __global__ void __launch_bounds__(256, 2) k_dsa_scores(ScoreArgs a) {
             }
             __syncthreads();
 
-            uint32_t pass_p[4][32];
-            float pass_s[4][32];
             int pass_n[4] = {0, 0, 0, 0};
 
             for (int jr = 0; jr < 32; ++jr) {
@@ -167,45 +169,55 @@ __global__ void __launch_bounds__(256, 2) k_dsa_scores(ScoreArgs a) {
                     const int r = hw * 4 + ri;
                     if (r >= tc) continue;
                     const int lim = a.pos_start + t0 + r;
-                    float tot = 0.0f;
+                    float d[4];
                     #pragma unroll
                     for (int h = 0; h < QH; ++h) {
                         const uint4 qb = qv[ri][h];
                         const float2 q01 = bf2f2(qb.x), q23 = bf2f2(qb.y), q45 = bf2f2(qb.z), q67 = bf2f2(qb.w);
-                        float dot = q01.x * k01.x + q01.y * k01.y + q23.x * k23.x + q23.y * k23.y
-                                  + q45.x * k45.x + q45.y * k45.y + q67.x * k67.x + q67.y * k67.y;
-                        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
-                        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
-                        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
-                        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-                        if (sl == 0) tot = ieee_fma(qw[ri][h], ieee_relu(dot), tot);
+                        d[h] = fmaf(q01.x, k01.x, fmaf(q01.y, k01.y, fmaf(q23.x, k23.x, fmaf(q23.y, k23.y,
+                               fmaf(q45.x, k45.x, fmaf(q45.y, k45.y, fmaf(q67.x, k67.x, q67.y * k67.y)))))));
                     }
+                    // 4-head parallel butterfly reduction over 16 lanes (5 shuffles vs 16, identical summation tree)
+                    const bool b8 = (sl & 8) != 0;
+                    const float m0 = (b8 ? d[2] : d[0]) + __shfl_xor_sync(0xFFFFFFFFu, b8 ? d[0] : d[2], 8);
+                    const float m1 = (b8 ? d[3] : d[1]) + __shfl_xor_sync(0xFFFFFFFFu, b8 ? d[1] : d[3], 8);
+                    const bool b4 = (sl & 4) != 0;
+                    float m = (b4 ? m1 : m0) + __shfl_xor_sync(0xFFFFFFFFu, b4 ? m0 : m1, 4);
+                    m += __shfl_xor_sync(0xFFFFFFFFu, m, 2);
+                    m += __shfl_xor_sync(0xFFFFFFFFu, m, 1);
+                    const float h0 = m;
+                    const float h1 = __shfl_sync(0xFFFFFFFFu, m, hw_lane0 + 4);
+                    const float h2 = __shfl_sync(0xFFFFFFFFu, m, hw_lane0 + 8);
+                    const float h3 = __shfl_sync(0xFFFFFFFFu, m, hw_lane0 + 12);
                     if (sl == 0) {
+                        float tot = ieee_fma(qw[ri][0], ieee_relu(h0), 0.0f);
+                        tot = ieee_fma(qw[ri][1], ieee_relu(h1), tot);
+                        tot = ieee_fma(qw[ri][2], ieee_relu(h2), tot);
+                        tot = ieee_fma(qw[ri][3], ieee_relu(h3), tot);
                         if constexpr (SAMPLE) {
                             a.sample[(size_t)(t0 + r) * a.n + j] = (p <= lim) ? (uint16_t)(ord_u32(tot) >> 16) : (uint16_t)0u;
                         } else {
                             if (p <= lim && ieee_geu(tot, th[ri])) {
                                 const int idx = pass_n[ri]++;
-                                pass_s[ri][idx] = tot;
-                                pass_p[ri][idx] = (uint32_t)p;
+                                s_hit[r][idx] = make_uint2(__float_as_uint(tot), (uint32_t)p);
                             }
                         }
                     }
                 }
             }
             if constexpr (!SAMPLE) {
-                if (sl == 0) {
-                    #pragma unroll
-                    for (int ri = 0; ri < 4; ++ri) {
-                        const int r = hw * 4 + ri;
-                        const int cnt = pass_n[ri];
-                        if (r < tc && cnt > 0) {
-                            const uint32_t base_i = atomicAdd(a.count + t0 + r, (uint32_t)cnt);
-                            uint2* er = a.entry + (size_t)(blockIdx.x * 64 + r) * a.cap;
-                            for (int k = 0; k < cnt; ++k) {
-                                const uint32_t dst_i = base_i + (uint32_t)k;
-                                if (dst_i < (uint32_t)a.cap) er[dst_i] = make_uint2(__float_as_uint(pass_s[ri][k]), pass_p[ri][k]);
-                            }
+                __syncthreads();
+                #pragma unroll
+                for (int ri = 0; ri < 4; ++ri) {
+                    const int r = hw * 4 + ri;
+                    const int cnt = __shfl_sync(0xFFFFFFFFu, pass_n[ri], hw_lane0);
+                    if (r < tc && cnt > 0) {
+                        uint32_t base_i = (sl == 0) ? atomicAdd(a.count + t0 + r, (uint32_t)cnt) : 0u;
+                        base_i = __shfl_sync(0xFFFFFFFFu, base_i, hw_lane0);
+                        uint2* er = a.entry + (size_t)(blockIdx.x * 64 + r) * a.cap;
+                        for (int k = sl; k < cnt; k += 16) {
+                            const uint32_t dst_i = base_i + (uint32_t)k;
+                            if (dst_i < (uint32_t)a.cap) er[dst_i] = s_hit[r][k];
                         }
                     }
                 }

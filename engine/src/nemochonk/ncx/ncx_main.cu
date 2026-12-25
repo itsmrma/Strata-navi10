@@ -963,6 +963,7 @@ struct Engine {
     float *d_idx_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
     size_t idx_scores_elems = 0;
     size_t split_slots_cap = 0, pp_saved_split_slots_cap = 0;
+    size_t pp_saved_c32_elems = 0;
     uint32_t* d_idx_topk_scratch = nullptr;
     int32_t* d_idx_topk = nullptr;
     float* d_router = nullptr;
@@ -1434,32 +1435,36 @@ struct Engine {
     __half* d_a16 = nullptr;        // [Tmax, 12288] activation rows as FP16
     float* d_c32 = nullptr;         // GEMM tile of the output (FP32), sliced over N when M * N does not fit
     size_t c32_elems = 0;
-    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr) {
+    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr,
+                   int y_ld = 0, int y_col0 = 0, bool a16_ready = false) {
         __half* a16 = xs.a ? reinterpret_cast<__half*>(xs.a) : d_a16;
         float* c32 = xs.h ? xs.h : d_c32;
-        const size_t c32_cap = (xs.h ? (size_t)Tcap * TOPK * IDIM : c32_elems);
+        const size_t c32_cap = (c32_elems > 0) ? c32_elems : (xs.h ? (size_t)Tcap * TOPK * IDIM : (size_t)0);
         if (!f16tc || !a16 || !c32 || !wscr || M > Tcap || w.K > 12288 || (w.K & 7)) return false;
 #if defined(STRATA_USE_HIP)
         if (w.is_qsub()) return false;
 #endif
+        const int nsl = (int)std::min<size_t>((size_t)w.N, (c32_cap / (size_t)M) & ~(size_t)7);
+        if (nsl <= 0) return false;
         __half* w16 = reinterpret_cast<__half*>(wscr);
-        if (w.lay == ncx::c2::L_Q6_K) ncx::c2::launch_layout_decode_h(w.raw, w.N, w.K, w16, st);
+        if (w.bf) ncx::launch_bf16_to_h(w.bf, w16, (size_t)w.N * w.K, st);
+        else if (w.lay == ncx::c2::L_Q6_K) ncx::c2::launch_layout_decode_h(w.raw, w.N, w.K, w16, st);
         else if (w.is_iq()) ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
 #if !defined(STRATA_USE_HIP)
         else if (w.is_qsub()) ncx::launch_dequant_qsub_h(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, w16, st);
 #endif
         else ncx::launch_dequant_q8_h(w.q, w.sc, w.N, w.K, w.fwht, w16, st);
-        ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        if (!a16_ready) ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
         cublasSetStream(cb, st);
         const float one = 1.0f, zero = 0.0f;
-        const int nsl = (int)std::min<size_t>((size_t)w.N, (c32_cap / (size_t)M) & ~(size_t)7);
+        const int out_ld = (y_ld > 0) ? y_ld : w.N;
         for (int n0 = 0; n0 < w.N; n0 += nsl) {
             const int nn = std::min(nsl, w.N - n0);
             const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
                                                   c32, CUDA_R_32F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
-            if (yb) ncx::launch_slice_out_bf16(c32, M, nn, w.N, n0, yb, st);
-            else ncx::launch_slice_out_f32(c32, M, nn, w.N, n0, yf, st);
+            if (yb) ncx::launch_slice_out_bf16(c32, M, nn, out_ld, y_col0 + n0, yb, st);
+            else ncx::launch_slice_out_f32(c32, M, nn, out_ld, y_col0 + n0, yf, st);
         }
         return true;
     }
@@ -1968,6 +1973,15 @@ struct Engine {
             else ncx::c2::launch_lin_many(m, y, ld, 4, d_normed, T, st);
             return;
         }
+        if (T > 8 && f16tc) {
+            if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)ATT_HEADS * ATT_HD * H));
+            bool a16_done = false;
+            for (int i = 0; i < 4; ++i) {
+                if (trunk_f16(*w[i], d_normed, T, y[i], nullptr, d_wscratch, 0, 0, a16_done)) a16_done = true;
+                else { qlin(*w[i], d_normed, T, y[i]); a16_done = false; }
+            }
+            return;
+        }
         for (int i = 0; i < 4; ++i) qlin(*w[i], d_normed, T, y[i]);
     }
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
@@ -2388,7 +2402,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #else
     if (f16tc) {
         d_a16 = reinterpret_cast<__half*>(xs.a);
-        c32_elems = (size_t)Tmax * TOPK * IDIM;
+        if (c32_elems == 0) c32_elems = (size_t)Tmax * TOPK * IDIM;
         d_c32 = xs.h;
     }
     // On HIP with native WMMA/fdot2 trunk GEMM active, prefill GEMMs never use d_wscratch (saves ~108 MiB VRAM; lazy fallback in qlin() remains).
@@ -2446,7 +2460,17 @@ void Engine::alloc_row_scratch(size_t T) {
     static const bool gdp_fast_env = (!std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0) && !std::getenv("NCX_NO_WY");
     static const bool mqa_wr_env = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     static const bool no_grp_env = std::getenv("NCX_NO_GROUPED") != nullptr && std::atoi(std::getenv("NCX_NO_GROUPED")) != 0;
-    const bool skip_gdp_split = slim || (!pack.is_gguf && pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3);
+#if defined(STRATA_USE_HIP)
+    static const bool r1_grp_fused_env =
+        (!std::getenv("NCX_HIP_IQ") || std::atoi(std::getenv("NCX_HIP_IQ")) != 0) &&
+        (!std::getenv("NCX_HIP_IQ_GRP") || std::atoi(std::getenv("NCX_HIP_IQ_GRP")) != 0) &&
+        (!std::getenv("NCX_HIP_RDNA1_FP16") || std::atoi(std::getenv("NCX_HIP_RDNA1_FP16")) != 0);
+    const bool r1_f16_compact = f16tc && pack.is_gguf && arch.cls == ncx::ArchClass::RDNA1 && r1_grp_fused_env;
+#else
+    const bool r1_f16_compact = false;
+#endif
+    const bool skip_gdp_split = slim || ((!pack.is_gguf || r1_f16_compact) && pp_aliasing && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3);
+    const size_t gdp_split_rows = skip_gdp_split ? size_t{0} : ((r1_f16_compact && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) ? std::min<size_t>(T, 8) : T);
     const bool compact_split = pp_aliasing && mqa_wr_env && (T > 8) && (kv_type == NcKvType::BF16) && (ATT_HEADS == 16);
     const size_t mqa_split_slots = compact_split ? size_t{256} : split_slots;  // keep 8x32 split scratch for prefill_super tail chunks (Tc <= 8)
     const bool bw_active = (acfg.bw_experts && !(std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) == 0)) ||
@@ -2463,7 +2487,16 @@ void Engine::alloc_row_scratch(size_t T) {
     const bool aq_two_plane = pack.is_gguf || (acfg.expert_i8 >= 2 || acfg.grouped_i8 >= 2 || acfg.grouped_dp4a >= 2 || acfg.bw_experts || std::getenv("NCX_BW") != nullptr);
     const size_t aq_stride = slim ? SLIM_AQ : aq_two_plane ? 8192u : 4096u;
     const size_t aq_bytes = std::max(T * TOPK * aq_stride, slim ? std::min<size_t>(T, 63) * TOPK * 8192u : size_t{0});  // chunks of less than 64 rows go through the former kernels: 8,192 bytes per pair
-    const bool alias_mix_exp = dmode != 0 && !f16tc && (pp_aliasing || !acfg.shortcut_overlap);
+    const bool alias_mix_exp = dmode != 0 && (!f16tc || r1_f16_compact) && (pp_aliasing || !acfg.shortcut_overlap);
+    if (r1_f16_compact) {
+        // RDNA1 fused FP16 grouped prefill stores W1->W2 intermediates in xs.aq (8192 B/pair = 4096 halves),
+        // so xs.a only needs [T, 12288] halves (24 KiB/tok) for trunk_f16 and xs.h only needs the c32 GEMM tile
+        // (capped at 48 MiB) + decode T<=8 scratch (1.25 MiB). Kept outside mix_ffn/exp alias so trunk_f16 never overlaps live mixer buffers.
+        const size_t c32_n = std::max<size_t>((size_t)std::min<size_t>(T, 8) * TOPK * IDIM, std::min<size_t>(T * 12288, (size_t)12582912));
+        xs.a = dalloc<float>(T * 6144);  // [T, 12288] __half
+        xs.h = dalloc<float>(c32_n);
+        if (dmode != 1) c32_elems = c32_n;
+    }
     size_t mix_ffn_base = 0, mix_ffn_end = 0;
     if (dmode) {
         mix_ffn_base = arena_used;
@@ -2478,16 +2511,16 @@ void Engine::alloc_row_scratch(size_t T) {
         // GDP and DSA mixers are mutually exclusive per layer.
         const size_t base_mix = arena_used;
         d_gdp_fused = dalloc<bf16>(T * GDP_FUSED);
-        d_gdp_q = skip_gdp_split ? nullptr : dalloc<bf16>(T * DQ);
-        d_gdp_k = skip_gdp_split ? nullptr : dalloc<bf16>(T * DK);
-        d_gdp_v = skip_gdp_split ? nullptr : dalloc<bf16>(T * DV);
-        const size_t gdp_conv_rows = skip_gdp_split ? size_t{1} : T;  // keep 1-row fallback if prefill_super tail has Tc == 1 without gdp_fuse
+        d_gdp_q = gdp_split_rows ? dalloc<bf16>(gdp_split_rows * DQ) : nullptr;
+        d_gdp_k = gdp_split_rows ? dalloc<bf16>(gdp_split_rows * DK) : nullptr;
+        d_gdp_v = gdp_split_rows ? dalloc<bf16>(gdp_split_rows * DV) : nullptr;
+        const size_t gdp_conv_rows = (skip_gdp_split || (r1_f16_compact && gdp_fast_env && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3)) ? size_t{1} : T;
         d_gdp_qc = dalloc<bf16>(gdp_conv_rows * DQ);
         d_gdp_kc = dalloc<bf16>(gdp_conv_rows * DK);
         d_gdp_vc = dalloc<bf16>(gdp_conv_rows * DV);
-        d_gdp_gate = skip_gdp_split ? nullptr : dalloc<bf16>(T * DG);
-        d_gdp_decay = skip_gdp_split ? nullptr : dalloc<bf16>(T * DD);
-        d_gdp_beta = skip_gdp_split ? nullptr : dalloc<bf16>(T * DB);
+        d_gdp_gate = gdp_split_rows ? dalloc<bf16>(gdp_split_rows * DG) : nullptr;
+        d_gdp_decay = gdp_split_rows ? dalloc<bf16>(gdp_split_rows * DD) : nullptr;
+        d_gdp_beta = gdp_split_rows ? dalloc<bf16>(gdp_split_rows * DB) : nullptr;
         d_gdp_o = dalloc<bf16>(T * DG);
         d_gdp_onorm = dalloc<bf16>(T * DG);
         const size_t gdp_end = arena_used;
@@ -2555,8 +2588,11 @@ void Engine::alloc_row_scratch(size_t T) {
         if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t after_perm = arena_used;
         arena_used = mix_ffn_base;
-        xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
-        xs.a = xs.h;
+        if (!r1_f16_compact) {
+            xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
+            xs.a = xs.h;
+            if (dmode != 1 && f16tc) c32_elems = xs.h ? (T * TOPK * IDIM) : 0;
+        }
         xs.aq = dalloc<int8_t>(aq_bytes);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
         if (pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
@@ -2577,8 +2613,11 @@ void Engine::alloc_row_scratch(size_t T) {
             arena_used = after_perm;
         }
     } else {
-        xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
-        xs.a = skip_xs_ha ? nullptr : (f16tc ? dalloc<float>(T * TOPK * IDIM) : xs.h);
+        if (!r1_f16_compact) {
+            xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
+            xs.a = skip_xs_ha ? nullptr : (f16tc ? dalloc<float>(T * TOPK * IDIM) : xs.h);
+            if (dmode != 1 && f16tc) c32_elems = xs.h ? (T * TOPK * IDIM) : 0;
+        }
         xs.y = dalloc<float>(T * TOPK * LAT);
         xs.aq = dalloc<int8_t>(aq_bytes);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
@@ -3970,6 +4009,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool passes) {
     tier.nslots += std::max(0, stage_n);
     tier.nscratch += std::max(0, stage_n);
     pp_saved_split_slots_cap = split_slots_cap;
+    pp_saved_c32_elems = c32_elems;
     d_arena = tier.d_pool + start + extra;
     arena_cap = hot_end - start - extra;
     arena_used = 0;
@@ -4107,6 +4147,7 @@ void Engine::pp_end(bool last) {
     size_t i = 0;
     row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; });
     split_slots_cap = pp_saved_split_slots_cap;
+    c32_elems = pp_saved_c32_elems;
     d_arena = nullptr;
     d_pp_res_tab = nullptr;
     d_pp_stg_tabs = nullptr;
@@ -5230,13 +5271,27 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 qlin(g.w_in_parts[4], d_normed, 1, dst + DQ + DK + DV + DG);
                 qlin(g.w_in_parts[5], d_normed, 1, dst + DQ + DK + DV + DG + DD);
             } else {
-                qlin(g.w_in_parts[0], d_normed, T, d_gdp_q);
-                qlin(g.w_in_parts[1], d_normed, T, d_gdp_k);
-                qlin(g.w_in_parts[2], d_normed, T, d_gdp_v);
-                qlin(g.w_in_parts[3], d_normed, T, d_gdp_gate);
-                qlin(g.w_in_parts[4], d_normed, T, d_gdp_decay);
-                qlin(g.w_in_parts[5], d_normed, T, d_gdp_beta);
-                ncx::launch_pack_6_bf16(d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, dst, T, st);
+                bool did_f16 = false;
+                if (T > 8 && f16tc) {
+                    if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)DK * H));
+                    const int offs[6] = {0, DQ, DQ + DK, DQ + DK + DV, DQ + DK + DV + DG, DQ + DK + DV + DG + DD};
+                    did_f16 = true;
+                    for (int i = 0; i < 6; ++i) {
+                        if (!trunk_f16(g.w_in_parts[i], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, offs[i], /*a16_ready=*/i > 0)) {
+                            did_f16 = false;
+                            break;
+                        }
+                    }
+                }
+                if (!did_f16) {
+                    qlin(g.w_in_parts[0], d_normed, T, d_gdp_q);
+                    qlin(g.w_in_parts[1], d_normed, T, d_gdp_k);
+                    qlin(g.w_in_parts[2], d_normed, T, d_gdp_v);
+                    qlin(g.w_in_parts[3], d_normed, T, d_gdp_gate);
+                    qlin(g.w_in_parts[4], d_normed, T, d_gdp_decay);
+                    qlin(g.w_in_parts[5], d_normed, T, d_gdp_beta);
+                    ncx::launch_pack_6_bf16(d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, dst, T, st);
+                }
             }
         } else {
             qlin(g.w_in, d_normed, T, dst);
@@ -5509,7 +5564,7 @@ void Engine::forward(const int* ids, int T) {
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
-        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
+        const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0 || (arch.cls == ncx::ArchClass::RDNA1 && (double)arch.vram_bytes >= 5.5 * 1073741824.0)))) && taps_dir.empty() && !sub_cb && !peer;
         const bool spec_tail = spec_on && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer

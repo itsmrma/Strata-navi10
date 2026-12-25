@@ -266,6 +266,7 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
 namespace hipiq {
 bool launch_decode_r4_bf16(int code, const uint8_t* src, int rows, int cols, __nv_bfloat16* out, cudaStream_t st);
 bool launch_decode_r4_f32(int code, const uint8_t* src, int rows, int cols, float* out, cudaStream_t st);
+bool launch_decode_iq_h_hip(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
 }
 #else
 #include "ncx_iq_repack.cuh"
@@ -303,6 +304,9 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
     k_decode_mat<float><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
 }
 void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    if (hipiq::launch_decode_iq_h_hip(code, src, rows, cols, out, st)) return;
+#endif
     const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
 #if !defined(STRATA_USE_HIP)
     if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<__half>(code, src, n_sb, out, st); return; }

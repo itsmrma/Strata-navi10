@@ -366,9 +366,11 @@ __global__ void __launch_bounds__(256) k_expert_act_q8_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
     const float* __restrict__ h, float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int ch = blockIdx.x * 8 + warp;  // 0..31
-    const bool fw = (tab[ids[p]].flags & 2) != 0;
+    const bool fw = (d.flags & 2) != 0;
     const float4 hv = *reinterpret_cast<const float4*>(h + (size_t)p * 4096 + ch * 128 + lane * 4);
     float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
     if (fw) warp_fwht128(v, lane);
