@@ -164,6 +164,9 @@ void Engine::c2_slice(int m, bool sel, int M) {
     if (c.xw.a && ncx::c2::experts_supported(h_tab_meta[g0].c1, h_tab_meta[g0].c2)) {
         ncx::c2::launch_experts(d_tab_all + g0, d_topk_ids, d_latent, M, TOPK, h_tab_meta[g0].c1, h_tab_meta[g0].c2, CLAMP, true, c.xw, xs.y, st);
     } else {
+#if defined(STRATA_USE_HIP)
+        if (pack.is_gguf) ncx::set_gguf_iq_layer_codes(h_tab_meta[g0].c1, h_tab_meta[g0].c2);
+#endif
         ncx::launch_expert_prep(d_latent, M, xs, st);
         ncx::set_expert_rows(M);
         ncx::launch_expert_pairs(d_tab_all + g0, d_topk_ids, nullptr, M * TOPK, TOPK, CLAMP, d_e8p, xs, st);

@@ -234,6 +234,7 @@ bool Engine::load_dmtp(const std::string& path) {
         }
         m.d_exp = dalloc<ncx::ExpDesc>(tab.size());
         CK(cudaMemcpy(m.d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+        if (!mex.empty()) { m.c1 = mex[0].c1; m.c2 = mex[0].c2; }
     }
     P = &pack;
     // Build the 15.47 MiB L2-resident 2-bit unshrunk proxy draft head (16,384 Base + 512 Dynamic Context)
@@ -467,6 +468,9 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st2);
         nc_bf16_linear(cb, d_shortcut, l.down.bf, d_latent, 1, LAT, H, st2);
         ncx::set_gguf_iq_experts(m.gguf);
+#if defined(STRATA_USE_HIP)
+        if (m.gguf) ncx::set_gguf_iq_layer_codes(m.c1, m.c2);
+#endif
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
         ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, 1, LAT, EPS, st2);
@@ -499,6 +503,9 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
         nc_bf16_linear(cb, d_shortcut, l.down.bf, d_latent, 1, LAT, H, st);
         ncx::set_gguf_iq_experts(m.gguf);
+#if defined(STRATA_USE_HIP)
+        if (m.gguf) ncx::set_gguf_iq_layer_codes(m.c1, m.c2);
+#endif
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
         ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, 1, LAT, EPS, st);
@@ -594,6 +601,9 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
     bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
     ncx::set_gguf_iq_experts(m.gguf);
+#if defined(STRATA_USE_HIP)
+    if (m.gguf) ncx::set_gguf_iq_layer_codes(m.c1, m.c2);
+#endif
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
     ncx::set_gguf_iq_experts(pack.is_gguf);
     nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, N, LAT, EPS, st);

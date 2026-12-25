@@ -1884,6 +1884,7 @@ struct Engine {
         uint8_t* d_sec4 = nullptr;
         ncx::ExpDesc* d_exp = nullptr;
         uint8_t* d_res_mask = nullptr;  // [NEXP] 1 = resident hot expert, 0 = omitted cold expert (null = all 512 resident)
+        int c1 = 0, c2 = 0;             // expert W1/W2 codec codes (used by HIP IQ launcher)
         int hot_experts = 64;           // NCX_MTP_HOT_EXPERTS (default 64 MXFP4-only; 512 = all experts)
         int topk = 6;                   // NCX_MTP_TOPK (default 6 for fast MTP)
         int router_mode = 0;            // NCX_MTP_ROUTER_MODE: 0 = resident-masked top-k, 1 = true top-k drop-cold
@@ -3918,7 +3919,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool passes) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
     if (std::getenv("NCX_PP_CHUNK") && pp_max <= 0) return tmax;
-    if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 7.5 * 1073741824.0) return tmax;
+    if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 5.5 * 1073741824.0) return tmax;
     if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
