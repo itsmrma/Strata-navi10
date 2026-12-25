@@ -46,17 +46,16 @@ enum Code : int {
     C_IQ1_S = 31, C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
     C_IQ3_XXS = 36, C_IQ3_S = 37, C_IQ4_XS = 38, C_Q4_K = 39, C_Q8_0 = 40,
 #if defined(STRATA_USE_HIP)
-    C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45, C_R4_IQ1_32 = 46
+    C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45, C_R4_IQ1_32 = 46,
 #else
     C_R4_IQ3S_32 = 41, C_R4_IQ3XXS_32 = 42, C_R4_IQ2_32 = 43,
-    C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46
+    C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46,
 #endif
+    C_Q2_K = 48, C_Q5_K = 49, C_Q6_K = 50
 };
-#if defined(STRATA_USE_HIP)
-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_32; }
-#else
+inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_Q6_K; }
+#if !defined(STRATA_USE_HIP)
 inline bool code_is_r4(int code) { return code >= C_R4_IQ3S_32 && code <= C_R4_IQ1_16; }
-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_16; }
 inline int r4_code_for(int code) {
     switch (code) {
         case C_IQ3_S:   return C_R4_IQ3S_32;
@@ -111,6 +110,7 @@ struct Pack {
     uint64_t size = 0;
     int fd = -1;
     void* win_file = nullptr;  // Windows: file HANDLE and mapping HANDLE (unused on POSIX)
+    std::vector<void*> win_readers;  // one handle per reader thread: Windows runs the reads of one synchronous handle one after the other
     void* win_map = nullptr;
     uint16_t profile = 0;
     uint64_t sec_off[6] = {}, sec_len[6] = {};
@@ -121,6 +121,7 @@ struct Pack {
     std::vector<int> layer_ids, moe_ids;
     int n_experts = 0;
     std::vector<Expert> experts;  // moe_slot * n_experts + e
+    std::vector<Expert> mtp_experts;  // GGUF: those of the MTP block behind the trunk (its other tensors: the mtp_* names of a DMTP-5 pack)
     uint8_t e8p[256 * 8] = {};
     bool have_e8p = false;
     std::vector<S5Record> s5;
@@ -149,6 +150,15 @@ struct Pack {
     bool pread_all(void* dst, uint64_t off, uint64_t n) const;
     // read one expert slab (contiguous for .strata; separate w1 + w2 slices packed into [0, w2off) + [w2off, bytes) for .gguf)
     bool pread_expert(const Expert& x, void* dst) const;
+    // the same slab, copied out of the file mapping (for experts whose pages are in RAM)
+    void copy_expert(const Expert& x, void* dst) const;
+    // bring the pages of one expert into RAM and into this process / let them go again (they stay in the Windows file cache until something else needs the memory)
+    void warm_expert(const Expert& x) const;
+    void cool_expert(const Expert& x) const;
+    // drop every mapped page from this process (the trunk leaves 3.2 GiB of them behind after its upload)
+    void release_map_pages() const;
+    // Windows: opens the readers again. What they read stays in the working set of the system cache (1.3 GiB after the load), and counts as used RAM, as long as one of them is open. No read may be under way
+    void renew_readers();
     const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
     bool open_gguf(std::string& err);
 };

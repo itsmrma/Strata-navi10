@@ -111,8 +111,8 @@ static int cmd_tkbench(Engine& e) {
     tm("gdp o_norm_gated", [&] { nc_gdp_o_norm_gated(e.d_gdp_o, e.d_gdp_fused + DQ + DK + DV, l.gdp.o_norm, e.d_gdp_onorm, 1, GDP_HEADS, GDP_V, EPS, st); }, n_gm);
     tm("router gate GEMV bf16 512x3072 f32", [&] { nc_bf16_linear_f32(e.cb, e.d_shortcut, l.gate, e.d_router, 1, NEXP, H, st); }, n_moe);
     tm("router topk", [&] { nc_moe_router_topk(e.d_router, l.router_bias, e.d_topk_ids, e.d_topk_wts, 1, NEXP, TOPK, ROUTED_SCALE, true, st); }, n_moe);
-    tm("down GEMV bf16 768x3072", [&] { nc_bf16_linear(e.cb, e.d_shortcut, l.down, e.d_latent, 1, LAT, H, st); }, n_moe);
-    tm("route_down_fused (norm+gate+down)", [&] { nc_route_down_fused(e.d_streams, l.sc_read, l.sc_norm, l.gate, l.down, e.d_router, e.d_latent, NEXP, LAT, EPS, st); }, n_moe);
+    tm("down GEMV bf16 768x3072", [&] { e.bf16_linear(e.d_shortcut, l.down, e.d_latent, 1, LAT, H); }, n_moe);
+    if (l.down.bf) tm("route_down_fused (norm+gate+down)", [&] { nc_route_down_fused(e.d_streams, l.sc_read, l.sc_norm, l.gate, l.down.bf, e.d_router, e.d_latent, NEXP, LAT, EPS, st); }, n_moe);
     {  // valid expert ids so the kernels do real work
         std::vector<int32_t> ids(TOPK);
         for (int i = 0; i < TOPK; ++i) ids[(size_t)i] = 7 + 41 * i;
@@ -123,17 +123,17 @@ static int cmd_tkbench(Engine& e) {
             tm("routed experts (10, launch_routed)", [&] { ncx::launch_routed_experts(e.d_exp + (size_t)moe_slot * NEXP, e.d_topk_ids, e.d_topk_wts, e.d_latent, 1, TOPK, CLAMP, e.d_e8p, e.xs, e.d_zroute, st); }, n_moe);
     }
     tm("rmsnorm(768)", [&] { nc_rmsnorm_bf16(e.d_zroute, e.ones768, e.d_znorm, 1, LAT, EPS, st); }, n_moe);
-    tm("up GEMV bf16 3072x768", [&] { nc_bf16_linear(e.cb, e.d_znorm, l.up, e.d_routed_out, 1, H, LAT, st); }, n_moe);
-    tm("rmsnorm_up_fused", [&] { nc_rmsnorm_up_fused(e.d_zroute, e.ones768, l.up, e.d_routed_out, H, EPS, st); }, n_moe);
+    tm("up GEMV bf16 3072x768", [&] { e.bf16_linear(e.d_znorm, l.up, e.d_routed_out, 1, H, LAT); }, n_moe);
+    if (l.up.bf) tm("rmsnorm_up_fused", [&] { nc_rmsnorm_up_fused(e.d_zroute, e.ones768, l.up.bf, e.d_routed_out, H, EPS, st); }, n_moe);
     tm("shared w1 GEMV 4096x3072", [&] { e.qlin(l.sh_w1, e.d_ffn_in, 1, e.d_shared_inter); }, n_moe);
     tm("shared w2 GEMV 3072x4096 (relu2)", [&] { e.qlin_act(l.sh_w2, e.d_shared_inter, 1, e.d_shared_out); }, n_moe);
     if (ds) {
         tm("dsa wq GEMV 4096x3072", [&] { e.qlin(ds->dsa.wq, e.d_normed, 1, e.d_dsa_q); }, n_ds);
         tm("dsa wo GEMV 3072x4096", [&] { e.qlin(ds->dsa.wo, e.d_dsa_o, 1, e.d_mixer); }, n_ds);
         tm("dsa wk/wv/idx_wk bf16 (3 launches)", [&] {
-            nc_bf16_linear(e.cb, e.d_normed, ds->dsa.wk, e.d_dsa_k, 1, ATT_HD, H, st);
-            nc_bf16_linear(e.cb, e.d_normed, ds->dsa.wv, e.d_dsa_v, 1, ATT_HD, H, st);
-            nc_bf16_linear(e.cb, e.d_normed, ds->dsa.idx_wk, e.d_idx_k, 1, IDX_HD, H, st);
+            e.bf16_linear(e.d_normed, ds->dsa.wk, e.d_dsa_k, 1, ATT_HD, H);
+            e.bf16_linear(e.d_normed, ds->dsa.wv, e.d_dsa_v, 1, ATT_HD, H);
+            e.bf16_linear(e.d_normed, ds->dsa.idx_wk, e.d_idx_k, 1, IDX_HD, H);
         }, n_ds);
     }
     if (dn) {

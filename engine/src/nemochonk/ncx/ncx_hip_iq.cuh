@@ -81,6 +81,10 @@ __device__ __forceinline__ void r4_lut16(uint32_t raw, uint32_t t0, uint32_t t1,
     w1 = static_cast<int>(__builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_o & 0x08080808u) >> 1)));
 }
 
+__host__ __device__ __forceinline__ constexpr int hipiq_sbb(int code) {
+    return (code >= DC_R4_IQ3S && code <= DC_R4_IQ1_32) ? 144 : iq_sbb(code);
+}
+
 __host__ __device__ __forceinline__ int sb_bytes_all(int code) {
     if (is_r4_code(code)) return 144;
     return iq_sb_bytes(code);
@@ -229,6 +233,33 @@ __device__ __forceinline__ void dec8_i8(const uint8_t* sb, int lane, int& w0, in
         wsc = iq_fp16(rd16_a2(blk));
         w0 = static_cast<int>(rd32_a2(blk + 2 + l * 8 + 0));
         w1 = static_cast<int>(rd32_a2(blk + 2 + l * 8 + 4));
+    } else if constexpr (CODE == DC_Q2_K) {
+        const uint8_t sc = __ldg(sb + (lane >> 1));
+        wsc = iq_fp16(rd16_a2(sb + 80)) * static_cast<float>(sc & 0x0Fu);
+        wmin = iq_fp16(rd16_a2(sb + 82)) * static_cast<float>(sc >> 4);
+        const uint8_t* qs = sb + 16 + ((ib >> 2) << 5) + l * 8;
+        const int sh = 2 * (ib & 3);
+        w0 = static_cast<int>((rd32_a2(qs + 0) >> sh) & 0x03030303u);
+        w1 = static_cast<int>((rd32_a2(qs + 4) >> sh) & 0x03030303u);
+    } else if constexpr (CODE == DC_Q5_K) {
+        const float d = iq_fp16(rd16_a2(sb));
+        const float dmin = iq_fp16(rd16_a2(sb + 2));
+        uint8_t sc = 0, mn = 0;
+        iq_k4_sc_min(ib, sb + 4, sc, mn);
+        wsc = d * static_cast<float>(sc);
+        wmin = dmin * static_cast<float>(mn);
+        const uint8_t* ql = sb + 48 + ((ib >> 1) << 5) + l * 8;
+        const uint8_t* qh = sb + 16 + l * 8;
+        const int sh = (ib & 1) * 4;
+        w0 = static_cast<int>(((rd32_a2(ql + 0) >> sh) & 0x0F0F0F0Fu) | (((rd32_a2(qh + 0) >> ib) & 0x01010101u) << 4));
+        w1 = static_cast<int>(((rd32_a2(ql + 4) >> sh) & 0x0F0F0F0Fu) | (((rd32_a2(qh + 4) >> ib) & 0x01010101u) << 4));
+    } else if constexpr (CODE == DC_Q6_K) {
+        wsc = iq_fp16(rd16_a2(sb + 208)) * static_cast<float>(static_cast<int8_t>(__ldg(sb + 192 + (lane >> 1))));
+        const uint8_t* ql = sb + ((ib >> 2) << 6) + ((ib & 1) << 5) + l * 8;
+        const uint8_t* qh = sb + 128 + ((ib >> 2) << 5) + l * 8;
+        const int sl = (ib & 2) * 2, sh = 2 * (ib & 3);
+        w0 = static_cast<int>(iq_sub_bytes(((rd32_a2(ql + 0) >> sl) & 0x0F0F0F0Fu) | (((rd32_a2(qh + 0) >> sh) & 0x03030303u) << 4), 0x20202020u));
+        w1 = static_cast<int>(iq_sub_bytes(((rd32_a2(ql + 4) >> sl) & 0x0F0F0F0Fu) | (((rd32_a2(qh + 4) >> sh) & 0x03030303u) << 4), 0x20202020u));
     }
 }
 
@@ -236,7 +267,7 @@ template <int CODE>
 __device__ __forceinline__ float dot8_dp4a(int w0, int w1, float wsc, float wmin, int2 xq, float xsc) {
     int isum = __dp4a(w0, xq.x, 0);
     isum = __dp4a(w1, xq.y, isum);
-    if constexpr (CODE == DC_Q4_K) {
+    if constexpr (CODE == DC_Q4_K || CODE == DC_Q2_K || CODE == DC_Q5_K) {
         int sa = __dp4a(0x01010101, xq.x, 0);
         sa = __dp4a(0x01010101, xq.y, sa);
         return xsc * (wsc * static_cast<float>(isum) - wmin * static_cast<float>(sa));
@@ -276,10 +307,7 @@ template <int CODE, int MT, int RW, bool ACT, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_iq_hip(
     const uint8_t* __restrict__ raw, const __nv_bfloat16* __restrict__ x,
     int M, int N, int K, float cs, OutT* __restrict__ y) {
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
-                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
-                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    constexpr int SBB = hipiq_sbb(CODE);
     // Stage 2 superblocks (512 elements) per tile -> 4.5 KiB LDS even at MT=8!
     alignas(16) __shared__ int8_t s_xq[MT][512];
     __shared__ float s_xsc[MT][16];
@@ -389,6 +417,9 @@ inline bool launch_gemv_iq_hip(int code, const uint8_t* raw, const __nv_bfloat16
         case DC_IQ4_XS:    dispatch_gemv_iq_mt<DC_IQ4_XS,    ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_Q4_K:      dispatch_gemv_iq_mt<DC_Q4_K,      ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_Q8_0:      dispatch_gemv_iq_mt<DC_Q8_0,      ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
+        case DC_Q2_K:      dispatch_gemv_iq_mt<DC_Q2_K,      ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
+        case DC_Q5_K:      dispatch_gemv_iq_mt<DC_Q5_K,      ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
+        case DC_Q6_K:      dispatch_gemv_iq_mt<DC_Q6_K,      ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_R4_IQ3S:   dispatch_gemv_iq_mt<DC_R4_IQ3S,   ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_R4_IQ3XXS: dispatch_gemv_iq_mt<DC_R4_IQ3XXS, ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_R4_IQ2_32: dispatch_gemv_iq_mt<DC_R4_IQ2_32, ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
@@ -492,10 +523,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
     const __nv_bfloat16* __restrict__ zb, int K10, float clamp_scale, float* __restrict__ hbuf) {
     constexpr int COLS = 768;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
-                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
-                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    constexpr int SBB = hipiq_sbb(CODE);
     alignas(16) __shared__ int8_t s_xq[COLS];
     __shared__ float s_xsc[24];
     alignas(16) __shared__ float hs[128];
@@ -566,10 +594,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
     const float* __restrict__ hbuf, float* __restrict__ y) {
     constexpr int ROWS = 768;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
-                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
-                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    constexpr int SBB = hipiq_sbb(CODE);
     alignas(16) __shared__ int8_t s_xq[4096];
     __shared__ float s_xsc[128];
 
@@ -623,10 +648,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_dedup_hip(
     const int* __restrict__ it_p, const int* __restrict__ n_it,
     const __nv_bfloat16* __restrict__ zb, int K10, float clamp_scale, float* __restrict__ hbuf) {
     constexpr int COLS = 768;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
-                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
-                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    constexpr int SBB = hipiq_sbb(CODE);
     const int it = static_cast<int>(blockIdx.y);
     if (it >= *n_it) return;
     const ExpDesc d = tab[it_exp[it]];
@@ -705,10 +727,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_dedup_hip(
     const int* __restrict__ it_p, const int* __restrict__ n_it,
     const float* __restrict__ hbuf, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096, KT = 1024;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
-                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
-                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    constexpr int SBB = hipiq_sbb(CODE);
     const int it = static_cast<int>(blockIdx.y);
     if (it >= *n_it) return;
     const ExpDesc d = tab[it_exp[it]];
@@ -813,10 +832,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_wmma_hip(
     const __nv_bfloat16* __restrict__ zb, int K10, float* __restrict__ h) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 4096, COLS = 768, GM = 16 * NT_M;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
-                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
-                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    constexpr int SBB = hipiq_sbb(CODE);
     const int it = static_cast<int>(blockIdx.y);
     if (it >= *ng) return;
     alignas(16) __shared__ int8_t xs[GM * COLS];
@@ -940,10 +956,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_wmma_hip(
     const int8_t* __restrict__ aq, const float* __restrict__ asc, float* __restrict__ y) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 768, COLS = 4096, KT = 512, GM = 16 * NT_M;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
-                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
-                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    constexpr int SBB = hipiq_sbb(CODE);
     const int it = static_cast<int>(blockIdx.y);
     if (it >= *ng) return;
     alignas(16) __shared__ int8_t xs[GM * KT];
@@ -1072,10 +1085,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_r2_hip(
     const __nv_bfloat16* __restrict__ zb, int K10, float* __restrict__ h) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
     constexpr int ROWS = 4096, COLS = 768, GM = 8, RW = 2;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
-                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
-                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    constexpr int SBB = hipiq_sbb(CODE);
     const int it = static_cast<int>(blockIdx.y);
     if (it >= *ng) return;
     alignas(16) __shared__ int8_t xs[GM][COLS];
@@ -1146,10 +1156,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
     const int8_t* __restrict__ aq, const float* __restrict__ asc, float* __restrict__ y) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
     constexpr int ROWS = 768, COLS = 4096, KT = 512, GM = 8, RW = 2;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
-                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
-                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    constexpr int SBB = hipiq_sbb(CODE);
     const int it = static_cast<int>(blockIdx.y);
     if (it >= *ng) return;
     alignas(16) __shared__ int8_t xs[GM][KT];
@@ -1197,6 +1204,204 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
                 const float xl = xsc[q][c4];
                 #pragma unroll
                 for (int j = 0; j < RW; ++j) acc[j][q] += dot8_dp4a<CODE>(w0[j], w1[j], ws[j], wm[j], xq, xl);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int j = 0; j < RW; ++j) {
+        #pragma unroll 1
+        for (int q = 0; q < cnt; ++q) {
+            const float v = wsum32(acc[j][q]);
+            if (lane == 0) y[static_cast<size_t>(order[s0 + q]) * ROWS + r0 + j] = v;
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// 5b. RDNA1 (gfx1010/gfx1011/gfx1012) Rapid Packed FP16 (v_pk_fma_f16) 8-Token Grouped Prefill
+//     RDNA1 has no native v_dot4 (SDWA emulation is ~7 ALU ops/dot4), but has 2x-rate packed FP16
+//     (~14.4 TFLOPS on RX 5600 XT). Decodes each weight superblock ONCE into 4 __half2 pairs and
+//     multiplies across up to 8 tokens sharing the expert using __hfma2 with FP32 accumulation.
+// ============================================================================
+__device__ __forceinline__ void unpack_i8_h2(int w0, int w1, __half2 (&wh)[4]) {
+    const uint32_t u0 = static_cast<uint32_t>(w0), u1 = static_cast<uint32_t>(w1);
+    wh[0] = __floats2half2_rn(static_cast<float>(static_cast<int8_t>(u0)),       static_cast<float>(static_cast<int8_t>(u0 >> 8)));
+    wh[1] = __floats2half2_rn(static_cast<float>(static_cast<int8_t>(u0 >> 16)), static_cast<float>(static_cast<int8_t>(u0 >> 24)));
+    wh[2] = __floats2half2_rn(static_cast<float>(static_cast<int8_t>(u1)),       static_cast<float>(static_cast<int8_t>(u1 >> 8)));
+    wh[3] = __floats2half2_rn(static_cast<float>(static_cast<int8_t>(u1 >> 16)), static_cast<float>(static_cast<int8_t>(u1 >> 24)));
+}
+
+template <int CODE>
+__device__ __forceinline__ float dot8_h2(const __half2 (&wh)[4], float wsc, float wmin, const __half2 (&xh)[4], float xsc) {
+    __half2 ha = __hmul2(wh[0], xh[0]);
+    ha = __hfma2(wh[1], xh[1], ha);
+    ha = __hfma2(wh[2], xh[2], ha);
+    ha = __hfma2(wh[3], xh[3], ha);
+    const float dot = __low2float(ha) + __high2float(ha);
+    if constexpr (CODE == DC_Q4_K || CODE == DC_Q2_K || CODE == DC_Q5_K) {
+        const __half2 hs = __hadd2(__hadd2(xh[0], xh[1]), __hadd2(xh[2], xh[3]));
+        const float xs = __low2float(hs) + __high2float(hs);
+        return xsc * (wsc * dot - wmin * xs);
+    } else {
+        return (wsc * xsc) * dot;
+    }
+}
+
+template <int CODE>
+__global__ void __launch_bounds__(256, 2) k_expert_iq_w1_r1_hip(
+    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+    const __nv_bfloat16* __restrict__ zb, int K10, float* __restrict__ h) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__))
+    constexpr int ROWS = 4096, COLS = 768, GM = 8, RW = 2;
+    constexpr int SBB = hipiq_sbb(CODE);
+    const int it = static_cast<int>(blockIdx.y);
+    if (it >= *ng) return;
+    alignas(16) __shared__ __half2 xs[GM][COLS / 2];
+    __shared__ float xsc[GM][24];
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const ExpDesc d = tab[wl_e[it]];
+    if (d.base == nullptr) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+
+    if (warp < 3) {
+        #pragma unroll 1
+        for (int q = 0; q < cnt; ++q) {
+            const int tok = order[s0 + q] / K10;
+            const __nv_bfloat16* zr = zb + static_cast<size_t>(tok) * COLS + warp * 256 + lane * 8;
+            float v[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = __bfloat162float(zr[k]);
+            float m = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                            fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            const float inv = (m > 0.0f) ? (1.0f / m) : 0.0f;
+            const int hbase = warp * 128 + lane * 4;
+            xs[q][hbase + 0] = __floats2half2_rn(v[0] * inv, v[1] * inv);
+            xs[q][hbase + 1] = __floats2half2_rn(v[2] * inv, v[3] * inv);
+            xs[q][hbase + 2] = __floats2half2_rn(v[4] * inv, v[5] * inv);
+            xs[q][hbase + 3] = __floats2half2_rn(v[6] * inv, v[7] * inv);
+            if ((lane & 3) == 0) xsc[q][warp * 8 + (lane >> 2)] = m;
+        }
+    }
+    __syncthreads();
+
+    const int r0 = static_cast<int>(blockIdx.x) * (8 * RW) + warp * RW;
+    float acc[RW][GM];
+    #pragma unroll
+    for (int j = 0; j < RW; ++j)
+        #pragma unroll
+        for (int q = 0; q < GM; ++q) acc[j][q] = 0.0f;
+
+    #pragma unroll 1
+    for (int sbi = 0; sbi < 3; ++sbi) {
+        __half2 wh[RW][4];
+        float ws[RW], wm[RW];
+        #pragma unroll
+        for (int j = 0; j < RW; ++j) {
+            int w0 = 0, w1 = 0;
+            const uint8_t* sb = d.base + (static_cast<size_t>(r0 + j) * 3u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+            dec8_i8<CODE>(sb, lane, w0, w1, ws[j], wm[j]);
+            unpack_i8_h2(w0, w1, wh[j]);
+        }
+        const int sc_idx = sbi * 8 + (lane >> 2);
+        const int hbase = sbi * 128 + lane * 4;
+        #pragma unroll 1
+        for (int q = 0; q < cnt; ++q) {
+            const uint4 raw_x = *reinterpret_cast<const uint4*>(&xs[q][hbase]);
+            __half2 xh[4];
+            __builtin_memcpy(xh, &raw_x, 16);
+            const float xl = xsc[q][sc_idx];
+            #pragma unroll
+            for (int j = 0; j < RW; ++j) acc[j][q] += dot8_h2<CODE>(wh[j], ws[j], wm[j], xh, xl);
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < RW; ++j) {
+        #pragma unroll 1
+        for (int q = 0; q < cnt; ++q) {
+            const float v = wsum32(acc[j][q]);
+            if (lane == 0) h[static_cast<size_t>(order[s0 + q]) * ROWS + r0 + j] = v;
+        }
+    }
+#endif
+}
+
+template <int CODE>
+__global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r1_hip(
+    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+    const int8_t* __restrict__ aq, const float* __restrict__ asc, float* __restrict__ y) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__))
+    constexpr int ROWS = 768, COLS = 4096, KT = 512, GM = 8, RW = 2;
+    constexpr int SBB = hipiq_sbb(CODE);
+    const int it = static_cast<int>(blockIdx.y);
+    if (it >= *ng) return;
+    alignas(16) __shared__ __half2 xs[GM][KT / 2];
+    __shared__ float xsc[GM][4];
+    const int cnt = wl_c[it], s0 = wl_s[it];
+    const ExpDesc d = tab[wl_e[it]];
+    if (d.base == nullptr) return;
+    const uint8_t* base = d.base + d.w2off;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int r0 = static_cast<int>(blockIdx.x) * (8 * RW) + warp * RW;
+
+    float acc[RW][GM];
+    #pragma unroll
+    for (int j = 0; j < RW; ++j)
+        #pragma unroll
+        for (int q = 0; q < GM; ++q) acc[j][q] = 0.0f;
+
+    #pragma unroll 1
+    for (int kt = 0; kt < COLS / KT; ++kt) {
+        if (tid < cnt * 32) {
+            const int q = tid >> 5, c16 = tid & 31;
+            const int8_t* src = aq + static_cast<size_t>(order[s0 + q]) * COLS + kt * KT + c16 * 16;
+            const int4 v = *reinterpret_cast<const int4*>(src);
+            const uint32_t words[4] = {static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y), static_cast<uint32_t>(v.z), static_cast<uint32_t>(v.w)};
+            constexpr float inv128 = 1.0f / 128.0f;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t w = words[u];
+                xs[q][c16 * 8 + u * 2 + 0] = __floats2half2_rn(static_cast<float>(static_cast<int8_t>(w)) * inv128,
+                                                               static_cast<float>(static_cast<int8_t>(w >> 8)) * inv128);
+                xs[q][c16 * 8 + u * 2 + 1] = __floats2half2_rn(static_cast<float>(static_cast<int8_t>(w >> 16)) * inv128,
+                                                               static_cast<float>(static_cast<int8_t>(w >> 24)) * inv128);
+            }
+        }
+        if (tid < cnt * 4) {
+            const int q = tid >> 2, c4 = tid & 3;
+            xsc[q][c4] = asc[static_cast<size_t>(order[s0 + q]) * 32 + kt * 4 + c4] * 128.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int sl = 0; sl < 2; ++sl) {
+            const int sbi = kt * 2 + sl;
+            __half2 wh[RW][4];
+            float ws[RW], wm[RW];
+            #pragma unroll
+            for (int j = 0; j < RW; ++j) {
+                int w0 = 0, w1 = 0;
+                const uint8_t* sb = base + (static_cast<size_t>(r0 + j) * 16u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+                dec8_i8<CODE>(sb, lane, w0, w1, ws[j], wm[j]);
+                unpack_i8_h2(w0, w1, wh[j]);
+            }
+            const int c4 = sl * 2 + (lane >> 4);
+            const int hbase = sl * 128 + lane * 4;
+            #pragma unroll 1
+            for (int q = 0; q < cnt; ++q) {
+                const uint4 raw_x = *reinterpret_cast<const uint4*>(&xs[q][hbase]);
+                __half2 xh[4];
+                __builtin_memcpy(xh, &raw_x, 16);
+                const float xl = xsc[q][c4];
+                #pragma unroll
+                for (int j = 0; j < RW; ++j) acc[j][q] += dot8_h2<CODE>(wh[j], ws[j], wm[j], xh, xl);
             }
         }
         __syncthreads();
@@ -1319,6 +1524,9 @@ __global__ void k_group_pairs_iq_bkt2_hip(
         case DC_IQ4_XS:    FN<DC_IQ4_XS>(__VA_ARGS__);    break; \
         case DC_Q4_K:      FN<DC_Q4_K>(__VA_ARGS__);      break; \
         case DC_Q8_0:      FN<DC_Q8_0>(__VA_ARGS__);      break; \
+        case DC_Q2_K:      FN<DC_Q2_K>(__VA_ARGS__);      break; \
+        case DC_Q5_K:      FN<DC_Q5_K>(__VA_ARGS__);      break; \
+        case DC_Q6_K:      FN<DC_Q6_K>(__VA_ARGS__);      break; \
         case DC_R4_IQ3S:   FN<DC_R4_IQ3S>(__VA_ARGS__);   break; \
         case DC_R4_IQ3XXS: FN<DC_R4_IQ3XXS>(__VA_ARGS__); break; \
         case DC_R4_IQ2_32: FN<DC_R4_IQ2_32>(__VA_ARGS__); break; \
@@ -1347,6 +1555,18 @@ __global__ void k_group_pairs_iq_bkt2_hip(
         case DC_R4_IQ1_32: FN<DC_R4_IQ1_32>(__VA_ARGS__); break; \
         default: return false;                            \
     }
+
+template <int CODE>
+inline void launch_w1_r1_one(const ExpDesc* tab, const int* order, const int* wl_e, const int* wl_s, const int* wl_c,
+                             const int* ng, int need2, const __nv_bfloat16* z, int K10, float* h, cudaStream_t st) {
+    k_expert_iq_w1_r1_hip<CODE><<<dim3(4096 / 16, need2), 256, 0, st>>>(tab, order, wl_e, wl_s, wl_c, ng, z, K10, h);
+}
+
+template <int CODE>
+inline void launch_w2_r1_one(const ExpDesc* tab, const int* order, const int* wl_e, const int* wl_s, const int* wl_c,
+                             const int* ng, int need2, const int8_t* aq, const float* as, float* y, cudaStream_t st) {
+    k_expert_iq_w2_r1_hip<CODE><<<dim3(768 / 16, need2), 256, 0, st>>>(tab, order, wl_e, wl_s, wl_c, ng, aq, as, y);
+}
 
 template <int CODE>
 inline void launch_w1_r2_one(const ExpDesc* tab, const int* order, const int* wl_e, const int* wl_s, const int* wl_c,
@@ -1379,10 +1599,11 @@ inline bool try_launch_expert_pairs_iq_hip(
 
     // Path A: Grouped Prefill (cur_T >= 32, full W1+W2 pass, sc.aq & sc.as available)
     static const int grp_env = std::getenv("NCX_HIP_IQ_GRP") ? std::atoi(std::getenv("NCX_HIP_IQ_GRP")) : 1;
-    if (grp_env != 0 && cur_T >= 32 && mode == 0 && sc.h != nullptr && sc.aq != nullptr && sc.as != nullptr &&
-        c1 != DC_Q4_K && c2 != DC_Q4_K) {
+    static const int r1_fp16_env = std::getenv("NCX_HIP_RDNA1_FP16") ? std::atoi(std::getenv("NCX_HIP_RDNA1_FP16")) : 1;
+    if (grp_env != 0 && cur_T >= 32 && mode == 0 && sc.h != nullptr && sc.aq != nullptr && sc.as != nullptr) {
         const int gen = hip_grouped_arch_gen();
-        if (gen == 11 || gen == 12) {
+        if ((gen == 11 || gen == 12) &&
+            c1 != DC_Q4_K && c2 != DC_Q4_K && c1 != DC_Q2_K && c2 != DC_Q2_K && c1 != DC_Q5_K && c2 != DC_Q5_K) {
             auto& gs = g_iq_grp;
             const int need2 = 512 + (np + 15) / 16;
             if (np > gs.cap1) {
@@ -1408,6 +1629,34 @@ inline bool try_launch_expert_pairs_iq_hip(
                 if (g_probe) g_probe("x_w1");
                 k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
                 NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c2, launch_w2_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.aq, sc.as, sc.y, st);
+                if (g_probe) g_probe("x_w2");
+                return true;
+            }
+        } else if (gen == 9 && r1_fp16_env != 0) {
+            auto& gs = g_iq_grp;
+            const int need2 = 512 + (np + 7) / 8;
+            if (np > gs.cap1) {
+                if (gs.order) cudaFree(gs.order);
+                gs.cap1 = std::max(np, 4096);
+                if (cudaMalloc(&gs.order, static_cast<size_t>(gs.cap1) * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap1 = 0; }
+            }
+            if (need2 > gs.cap2) {
+                if (gs.wl) cudaFree(gs.wl);
+                gs.cap2 = std::max(need2, 2048);
+                if (cudaMalloc(&gs.wl, static_cast<size_t>(gs.cap2) * 9 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap2 = 0; }
+            }
+            if (!gs.ng) {
+                if (cudaMalloc(&gs.ng, 4 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.ng = nullptr; }
+            }
+            if (gs.order && gs.wl && gs.ng) {
+                int* wl_e = gs.wl;
+                int* wl_s = gs.wl + gs.cap2;
+                int* wl_c = gs.wl + 2 * gs.cap2;
+                k_group_pairs_t<8><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, wl_e, wl_s, wl_c, gs.ng);
+                NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_r1_one, tab, gs.order, wl_e, wl_s, wl_c, gs.ng, need2, sc.z, K10, sc.h, st);
+                if (g_probe) g_probe("x_w1");
+                k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+                NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_r1_one, tab, gs.order, wl_e, wl_s, wl_c, gs.ng, need2, sc.aq, sc.as, sc.y, st);
                 if (g_probe) g_probe("x_w2");
                 return true;
             }

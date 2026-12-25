@@ -247,6 +247,12 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
             for (int k = 0; k < 8; ++k) v[k] = d * static_cast<float>(qs[k]);
             break;
         }
+        case DC_Q2_K:
+        case DC_Q5_K:
+        case DC_Q6_K:
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = iq_sb_dec_dev(code, sb, lane * 8 + k);
+            break;
         default:
             #pragma unroll
             for (int k = 0; k < 8; ++k) v[k] = 0.0f;
@@ -296,12 +302,14 @@ void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fw
     }
     k_decode_mat<float><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
 }
-#if !defined(STRATA_USE_HIP)
 void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st) {
     const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+#if !defined(STRATA_USE_HIP)
     if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<__half>(code, src, n_sb, out, st); return; }
+#endif
     k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
 }
+#if !defined(STRATA_USE_HIP)
 bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
     return launch_repack_iq_to_r4_impl(src_code, src, dst, total_blocks, st);
 }
@@ -1154,9 +1162,7 @@ void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks,
 }
 bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
 #include "ncx_sm86_trunk.cuh"
-#if !defined(STRATA_USE_HIP)
-#include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
-#endif
+#include "ncx_oldtc.cuh"  // sp-pp-old: FP16 prefill helpers for sm_70/sm_75 and RDNA1 gfx101x
 #include "ncx_pp_trunk.cuh"
 #include "ncx_pp_trunk_dp4a.cuh"
 #include "ncx_qsub_trunk.cuh"

@@ -216,9 +216,19 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
+# c2: the kernels and the pack reader are compiled once and shared by ncx and its test programs
+add_library(ncx_kern OBJECT ncx/ncx_kernels.cu ncx/ncx_c2_trunk.cu ncx/ncx_c2_trunk_pp.cu ncx/ncx_c2_experts.cu ncx/ncx_c2_experts_pp.cu ncx/ncx_c2_gdp_pp.cu ncx/ncx_pack.cpp)
+target_include_directories(ncx_kern PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include ${_engine_root})
+target_link_libraries(ncx_kern PUBLIC CUDA::cudart CUDA::cublas Threads::Threads ncx_zstd)
+target_compile_options(ncx_kern PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
+  $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${NEMOCHONK_PTXAS_VERBOSE}>>:--ptxas-options=-v>)
+if(_nc_target_cuda_archs)
+  set_target_properties(ncx_kern PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+endif()
+add_executable(ncx ncx/ncx_main.cu ncx/ncx_c2_step.cu ncx/ncx_c2_dsa_pp.cu ncx/ncx_peer.cu $<TARGET_OBJECTS:ncx_kern> ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
-target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
+target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd ${CMAKE_DL_LIBS})
+set_source_files_properties(ncx/ncx_c2_step.cu ncx/ncx_c2_dsa_pp.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")  # the attention kernels of nc_kernels.cu, same bits
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${NEMOCHONK_PTXAS_VERBOSE}>>:--ptxas-options=-v>)
 # `--version` prints the shared engine version (engine/CMakeLists.txt), as build.py and verify_pkg.py check
@@ -257,7 +267,8 @@ endif()
 set(_ncx_cpuexp_srcs ncx/ncx_cpu_expert.cpp)
 if(_nc_is_x86)
   list(APPEND _ncx_cpuexp_srcs ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_avx512.cpp
-       ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_avx512.cpp)
+       ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_avx512.cpp
+       ncx/ncx_cpu_expert_c2.cpp)
 endif()
 add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})
 target_include_directories(ncx_cpuexp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/include)
@@ -266,13 +277,14 @@ target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 if(_nc_is_x86)
   target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
   if(MSVC)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_c2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
     set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
     target_compile_options(ncx_cpuexp PRIVATE -O3)
     set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(ncx/ncx_cpu_expert_c2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mbmi")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
   endif()
@@ -281,11 +293,39 @@ elseif(NOT MSVC)
 endif()
 target_link_libraries(ncx PRIVATE ncx_cpuexp)
 
-add_executable(ncx_cpu_expert_test ncx/ncx_cpu_expert_test.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+add_executable(ncx_cpu_expert_test ncx/ncx_cpu_expert_test.cpp $<TARGET_OBJECTS:ncx_kern>)
 target_include_directories(ncx_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart)
+target_link_libraries(ncx_cpu_expert_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart CUDA::cublas)
 target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
                        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2>)
 if(_nc_target_cuda_archs)
   set_target_properties(ncx_cpu_expert_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()
+
+# c2: number checks of the GGUF codecs on real rows of a model file, against ggml-base (loaded at run time). Not built by default
+add_executable(ncx_c2_test EXCLUDE_FROM_ALL ncx/ncx_c2_test.cpp $<TARGET_OBJECTS:ncx_kern>)
+target_include_directories(ncx_c2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(ncx_c2_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart CUDA::cublas Threads::Threads ${CMAKE_DL_LIBS})
+if(_nc_target_cuda_archs)
+  set_target_properties(ncx_c2_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+endif()
+
+# c2: the test programs of the kernels.  They need a card and real weights, so they are not built by default:
+#   cmake --build <folder> --target ncx_c2_trunk_test
+# What each one checks, its arguments and what "pass" looks like are at the top of its source.  The kernels are those of ncx, same options.
+set(_ncx_c2_tests ncx_c2_trunk_test ncx_c2_trunk_pp_test ncx_c2_experts_test ncx_c2_experts_pp_test ncx_c2_dsa_pp_test)
+foreach(_t ${_ncx_c2_tests})
+  add_executable(${_t} EXCLUDE_FROM_ALL ncx/${_t}.cu $<TARGET_OBJECTS:ncx_kern>)
+  target_link_libraries(${_t} PRIVATE nemochonk_core ncx_zstd)
+endforeach()
+target_sources(ncx_c2_dsa_pp_test PRIVATE ncx/ncx_c2_dsa_pp.cu)  # with the --use_fast_math set on this file for ncx
+# GDP: ncx_c2_gdp_former.cu holds the function that was replaced, and ncx_kern defines the same kernels, so ncx_kern stays out
+add_executable(ncx_c2_gdp_pp_test EXCLUDE_FROM_ALL ncx/ncx_c2_gdp_pp_test.cu ncx/ncx_c2_gdp_pp.cu ncx/ncx_c2_gdp_former.cu)
+target_link_libraries(ncx_c2_gdp_pp_test PRIVATE CUDA::cudart)
+foreach(_t ${_ncx_c2_tests} ncx_c2_gdp_pp_test)
+  target_include_directories(${_t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include ${_engine_root})
+  target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
+  if(_nc_target_cuda_archs)
+    set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+  endif()
+endforeach()

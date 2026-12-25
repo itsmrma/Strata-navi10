@@ -9,7 +9,8 @@ project(strata_nemochonk_hip LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(NC_HIP_ARCH "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201" CACHE STRING "HIP architectures (semicolon list)")
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(NC_HIP_ARCH "gfx1010;gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201" CACHE STRING "HIP architectures (semicolon list)")
 set(CMAKE_HIP_ARCHITECTURES ${NC_HIP_ARCH})
 set(CMAKE_HIP_STANDARD 20)
 enable_language(HIP)
@@ -102,7 +103,11 @@ add_library(ncx_zstd STATIC
   ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
 target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
 target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
-set(_ncx_cu ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu)
+set(_ncx_cu
+  ${_nc_dir}/ncx/ncx_main.cu ${_nc_dir}/ncx/ncx_kernels.cu
+  ${_nc_dir}/ncx/ncx_c2_trunk.cu ${_nc_dir}/ncx/ncx_c2_experts.cu ${_nc_dir}/ncx/ncx_c2_step.cu
+  ${_nc_dir}/ncx/ncx_c2_dsa_pp.cu
+  ${_nc_dir}/ncx/ncx_c2_trunk_pp.cu ${_nc_dir}/ncx/ncx_c2_experts_pp.cu ${_nc_dir}/ncx/ncx_c2_gdp_pp.cu)
 set_source_files_properties(${_ncx_cu} PROPERTIES LANGUAGE HIP)
 set(_ncx_vis ${_nc_dir}/ncx/ncx_vision.cu)
 set_source_files_properties(${_ncx_vis} PROPERTIES LANGUAGE HIP)
@@ -126,9 +131,9 @@ target_link_libraries(nc_vmm_probe PRIVATE nemochonk_core)
 set(_ncx_cpuexp_srcs ${_nc_dir}/ncx/ncx_cpu_expert.cpp)
 if(_nc_is_x86)
   list(APPEND _ncx_cpuexp_srcs ${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512vnni.cpp
-       ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx512.cpp)
+       ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_c2.cpp)
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
-  set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_c2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
 endif()
 add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})

@@ -78,6 +78,7 @@ static int hip_grouped_arch_gen() {
         if (std::strncmp(g, "gfx120", 6) == 0) gen = 12;
         else if (std::strncmp(g, "gfx11", 5) == 0) gen = 11;
         else if (std::strncmp(g, "gfx103", 6) == 0) gen = 10;
+        else if (std::strncmp(g, "gfx101", 6) == 0) gen = 9;
         else gen = -1;
     } else {
         gen = -1;

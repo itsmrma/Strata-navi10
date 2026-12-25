@@ -25,7 +25,7 @@
 
 namespace ncx {
 
-enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, PASCAL_SM60, RDNA4, RDNA3, RDNA35, RDNA2 };
+enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, PASCAL_SM60, RDNA4, RDNA3, RDNA35, RDNA2, RDNA1 };
 
 inline const char* arch_class_name(ArchClass c) {
     switch (c) {
@@ -43,6 +43,7 @@ inline const char* arch_class_name(ArchClass c) {
         case ArchClass::RDNA3: return "RDNA3";
         case ArchClass::RDNA35: return "RDNA3.5";
         case ArchClass::RDNA2: return "RDNA2";
+        case ArchClass::RDNA1: return "RDNA1";
         default: return "unknown";
     }
 }
@@ -139,6 +140,7 @@ inline bool detect_arch(int dev, ArchInfo& a) {
         else if (g.rfind("gfx1151", 0) == 0 || g.rfind("gfx1150", 0) == 0) a.cls = ArchClass::RDNA35;
         else if (g.rfind("gfx110", 0) == 0) a.cls = ArchClass::RDNA3;
         else if (g.rfind("gfx103", 0) == 0) a.cls = ArchClass::RDNA2;
+        else if (g.rfind("gfx101", 0) == 0) a.cls = ArchClass::RDNA1;
         else a.cls = ArchClass::UNKNOWN;
         a.name += std::string(" (") + g.substr(0, g.find(':')) + ")";
     }
@@ -148,7 +150,7 @@ inline bool detect_arch(int dev, ArchInfo& a) {
                                                             {"ampere", ArchClass::AMPERE}, {"hopper", ArchClass::HOPPER}, {"gb10", ArchClass::GB10},
                                                             {"turing", ArchClass::TURING}, {"volta", ArchClass::VOLTA}, {"pascal", ArchClass::PASCAL},
                                                             {"pascal-sm60", ArchClass::PASCAL_SM60},
-                                                            {"rdna4", ArchClass::RDNA4}, {"rdna3", ArchClass::RDNA3}, {"rdna35", ArchClass::RDNA35}, {"rdna2", ArchClass::RDNA2}};
+                                                            {"rdna4", ArchClass::RDNA4}, {"rdna3", ArchClass::RDNA3}, {"rdna35", ArchClass::RDNA35}, {"rdna2", ArchClass::RDNA2}, {"rdna1", ArchClass::RDNA1}};
         for (auto& e : m) if (std::strcmp(f, e.n) == 0) a.cls = e.c;
     }
     return true;
@@ -367,6 +369,28 @@ inline ArchConfig arch_table(ArchClass c) {
             k.measured = true;
             k.source = "RX 6700 XT gfx1031 (boxia, Linux): RDNA2 zero-spill fdot2 GEMM+grouped, sdot4 experts, tmax 1024+pp4096, cpu_on_pool_frac=0.40";
             break;
+        case ArchClass::RDNA1:
+            // Navi 10 (gfx1010/gfx1011/gfx1012, e.g. RX 5600 XT 6 GB): Wave32, no WMMA, no fdot2, no native v_dot4 (SDWA dp4a_rdna1),
+            // 2x-rate rapid packed FP16 (v_pk_fma_f16). Tight 6 GB headless budget: 0.25 GiB reserve, elastic Q8_0 KV, CPU experts for misses.
+            k.gdp_wy = false;
+            k.trunk_dp = true;
+            k.expert_i8 = 1;
+            k.wmma_gemm = false;
+            k.grouped_prefill = false;
+            k.grouped_i8 = 0;
+            k.hip_lds_tb = false;
+            k.default_tmax = 1024;
+            k.reserve_gib = 0.25;
+            k.cpu_on_pool_frac = 0.40;
+            k.spec_mtp = true;
+            k.spec_gate = 0.0;
+            k.dcut = 0.35f;
+            k.mtp_max_depth = 3;
+            k.shortcut_overlap = false;
+            k.direct_pin = false;
+            k.measured = false;
+            k.source = "RX 5600 XT gfx1010 (Navi 10, Fedora Headless): FP16 prefill + C2 decode graphs + elastic Q8 KV + CPU misses";
+            break;
         case ArchClass::HOPPER: k.expert_i8 = 2; k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane); dp4a experts"; break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;
     }
@@ -383,6 +407,7 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
         case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
+        case ArchClass::RDNA1: if (gib <= 6.5) k.default_tmax = 1024; break;
         default: break;
     }
 }

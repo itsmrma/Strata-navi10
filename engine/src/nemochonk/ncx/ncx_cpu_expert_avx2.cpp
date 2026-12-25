@@ -166,7 +166,7 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
         if (i < nrows) rows_s3_r<1>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, x, out + i);
         return;
     }
-    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+    if (iq_simd_code(code) && (K & 255) == 0 && K <= 8192) {
         rows_dot_iq_avx2(code, base, K, r0, nrows, x, out);
         return;
     }
@@ -358,7 +358,7 @@ void rows_m_dispatch(const Tables& T, int code, const uint8_t* base, int rows, i
 
 void rows_dot_m_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                      const float* const* xs, int M, float* const* outs) {
-    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+    if (iq_simd_code(code) && (K & 255) == 0 && K <= 8192) {
         rows_dot_iq_m_avx2(code, base, K, r0, nrows, xs, M, outs);
         return;
     }

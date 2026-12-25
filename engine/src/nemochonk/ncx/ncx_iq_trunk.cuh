@@ -71,9 +71,7 @@ __global__ void __launch_bounds__(256) k_gemv_iq_q8(
     const int row  = blockIdx.x * 8 + warp;
     const int nsb  = K >> 8;
     const int nb32 = K >> 5;
-    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
-                        (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
-                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
+    constexpr int SBB = iq_sbb(CODE);
 
     __shared__ __align__(16) int8_t s_xq[MT][1024];
     __shared__ __align__(16) float2 s_xd[MT][32];
@@ -156,6 +154,8 @@ inline void dispatch_code(int code, const uint8_t* raw, const int8_t* xq, const 
             case DC_IQ4_XS:       dispatch_mt<DC_IQ4_XS, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_Q4_K:         dispatch_mt<DC_Q4_K, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_Q8_0:         dispatch_mt<DC_Q8_0, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+            case DC_Q5_K:         dispatch_mt<DC_Q5_K, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+            case DC_Q6_K:         dispatch_mt<DC_Q6_K, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_R4_IQ3S_32:   dispatch_mt<DC_R4_IQ3S_32, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_IQ3_S:        dispatch_mt<DC_IQ3_S, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             default: break;
@@ -173,6 +173,8 @@ inline void dispatch_code(int code, const uint8_t* raw, const int8_t* xq, const 
             case DC_IQ4_XS:       dispatch_mt<DC_IQ4_XS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_Q4_K:         dispatch_mt<DC_Q4_K, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_Q8_0:         dispatch_mt<DC_Q8_0, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+            case DC_Q5_K:         dispatch_mt<DC_Q5_K, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+            case DC_Q6_K:         dispatch_mt<DC_Q6_K, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_R4_IQ3S_32:   dispatch_mt<DC_R4_IQ3S_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_R4_IQ3XXS_32: dispatch_mt<DC_R4_IQ3XXS_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_R4_IQ2_32:    dispatch_mt<DC_R4_IQ2_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;

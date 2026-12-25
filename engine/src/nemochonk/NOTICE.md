@@ -35,3 +35,16 @@ The prefill design of `ncx/ncx_expert_bw_big.inc` (one expert-grouped block-scal
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+## llama.cpp (MIT)
+
+The Contour C2-Lite work (`ncx/ncx_c2_*`, `ncx/ncx_cpu_expert_c2.*`, and the GGUF formats IQ1_S, Q2_K, Q5_K and Q6_K in the other files
+of `ncx/`) was written with the sources of llama.cpp (https://github.com/ggml-org/llama.cpp, release b13665) read as documentation of three
+things: the layout of the tensors in a GGUF file, the graph of the model, and how activations are rounded before a product. All of it is
+written again for this engine, no source file is copied; the same tools check it. The codebooks of IQ1_S are those Strata already had in
+`engine/include/strata/quant/strata-quant-common.h`, which carries the notice of ggml. The processor kernels add in the same order as the
+`vec_dot` functions of ggml on purpose, so that the results can be compared bit for bit.
+
+The released binaries of llama.cpp are the reference of the checks. `ncx_c2_test` loads `ggml-base` and `ggml-cpu-haswell`,
+`c2-lite/verify/llama_logits.py` loads `llama.dll` and the `ggml` libraries next to it, all at run time, and both declare the few structures
+they need for the calls. The engine itself neither links nor loads any of them, and none is distributed here.

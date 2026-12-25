@@ -6,34 +6,255 @@
 // context in both directions (the shrink happens in reset()). The kernels see one contiguous pointer per tensor.
 #pragma once
 #if defined(STRATA_USE_HIP)
-// AMD: the CUDA driver VMM API is not available. HIP builds use ncx_elastic_hip.hpp (ElasticBuf, NCX_ELASTIC_KV=1, self-tested: off where the chunks alias,
-// i.e. TheRock 10.2 on Windows); this stub keeps the engine code that talks to a KvArena compiling and always reports "unavailable".
+// AMD HIP VMM implementation of KvArena and PoolArena (hipMemAddressReserve / hipMemCreate / hipMemMap).
+// Self-tested via ElasticBuf::supported(dev) so broken runtimes (e.g. Windows WDDM chunk-aliasing builds)
+// safely report unavailable and fall back to plain hipMalloc buffers. On Linux KFD (including Navi 10 gfx1010),
+// this enables full 256K elastic Q8_0 KV cache + dynamic hot-expert pool trimming/restoration.
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#include "ncx_elastic_hip.hpp"
+
 namespace ncx {
+
+inline size_t hip_vmm_granularity(int dev) {
+    // Only allow HIP VMM when explicitly enabled or on non-Windows discrete GPUs where the aliasing self-test passes.
+    const char* ek = std::getenv("NCX_ELASTIC_KV");
+    const int ek_val = ek ? std::atoi(ek) : -1;
+    if (ek_val == 0) return 0;
+#if defined(_WIN32)
+    if (ek_val < 2) return 0;
+#else
+    int integrated = 0;
+    if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess && integrated && ek_val < 2) return 0;
+#endif
+    if (!ElasticBuf::supported(dev)) return 0;
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = dev;
+    size_t gran = 0;
+    if (hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum) != hipSuccess || gran == 0) return 0;
+    const size_t want = ElasticBuf::chunk_size();
+    return (want >= gran && (want % gran) == 0) ? want : gran;
+}
+
 class KvArena {
 public:
-    bool init(int, size_t) { return false; }
-    size_t granule() const { return 0; }
-    void* add(size_t) { return nullptr; }
-    bool ensure(size_t) { return true; }
-    void shrink(size_t) {}
-    size_t mapped_bytes() const { return 0; }
-    size_t reserved_bytes() const { return 0; }
-    size_t bytes_for(size_t) const { return 0; }
-    size_t bytes_needed(size_t) const { return 0; }
+    struct Region {
+        uint8_t* va = nullptr;
+        size_t bytes_per_token = 0;
+        size_t reserved = 0;
+        size_t mapped = 0;
+        struct Chunk { hipMemGenericAllocationHandle_t h; size_t off, size; };
+        std::vector<Chunk> chunks;
+    };
+
+    ~KvArena() {
+        for (auto& r : regions_) {
+            for (auto& c : r.chunks) {
+                hipMemUnmap(r.va + c.off, c.size);
+                hipMemRelease(c.h);
+            }
+            if (r.va) hipMemAddressFree(r.va, r.reserved);
+        }
+        regions_.clear();
+    }
+
+    bool init(int dev, size_t max_tokens) {
+        dev_ = dev;
+        max_tokens_ = max_tokens;
+        gran_ = hip_vmm_granularity(dev);
+        return gran_ != 0;
+    }
+    size_t granule() const { return gran_; }
+
+    void* add(size_t bytes_per_token) {
+        Region r;
+        r.bytes_per_token = bytes_per_token;
+        r.reserved = round_up(max_tokens_ * bytes_per_token);
+        void* p = nullptr;
+        if (hipMemAddressReserve(&p, r.reserved, gran_, nullptr, 0) != hipSuccess) return nullptr;
+        r.va = static_cast<uint8_t*>(p);
+        regions_.push_back(std::move(r));
+        return p;
+    }
+
+    bool ensure(size_t tokens) {
+        for (auto& r : regions_) {
+            const size_t need = round_up(tokens * r.bytes_per_token);
+            if (need <= r.mapped) continue;
+            const size_t step = r.mapped == 0 ? gran_ : std::max<size_t>(gran_, (size_t)4 << 20);
+            size_t target = std::min(r.reserved, std::max<size_t>(need, r.mapped + step));
+            target = round_up(target);
+            const size_t add = target - r.mapped;
+            hipMemAllocationProp prop{};
+            prop.type = hipMemAllocationTypePinned;
+            prop.location.type = hipMemLocationTypeDevice;
+            prop.location.id = dev_;
+            hipMemGenericAllocationHandle_t h = nullptr;
+            if (hipMemCreate(&h, add, &prop, 0) != hipSuccess) return false;
+            if (hipMemMap(r.va + r.mapped, add, 0, h, 0) != hipSuccess) { hipMemRelease(h); return false; }
+            hipMemAccessDesc d{};
+            d.location = prop.location;
+            d.flags = hipMemAccessFlagsProtReadWrite;
+            if (hipMemSetAccess(r.va + r.mapped, add, &d, 1) != hipSuccess) {
+                hipMemUnmap(r.va + r.mapped, add);
+                hipMemRelease(h);
+                return false;
+            }
+            r.chunks.push_back({h, r.mapped, add});
+            r.mapped = target;
+        }
+        return true;
+    }
+
+    void shrink(size_t tokens) {
+        for (auto& r : regions_) {
+            const size_t keep = round_up(tokens * r.bytes_per_token);
+            while (!r.chunks.empty() && r.chunks.back().off >= keep) {
+                const auto c = r.chunks.back();
+                r.chunks.pop_back();
+                hipMemUnmap(r.va + c.off, c.size);
+                hipMemRelease(c.h);
+                r.mapped = c.off;
+            }
+        }
+    }
+
+    size_t mapped_bytes() const {
+        size_t t = 0;
+        for (const auto& r : regions_) t += r.mapped;
+        return t;
+    }
+    size_t reserved_bytes() const {
+        size_t t = 0;
+        for (const auto& r : regions_) t += r.reserved;
+        return t;
+    }
+    size_t bytes_for(size_t tokens) const {
+        size_t t = 0;
+        for (const auto& r : regions_) t += round_up(tokens * r.bytes_per_token);
+        return t;
+    }
+    size_t bytes_needed(size_t tokens) const {
+        size_t total = 0;
+        for (const auto& r : regions_) {
+            const size_t need = round_up(tokens * r.bytes_per_token);
+            if (need <= r.mapped) continue;
+            const size_t step = r.mapped == 0 ? gran_ : std::max<size_t>(gran_, (size_t)4 << 20);
+            const size_t target = round_up(std::min(r.reserved, std::max<size_t>(need, r.mapped + step)));
+            total += target - r.mapped;
+        }
+        return total;
+    }
+    size_t tokens_max() const { return max_tokens_; }
+
+private:
+    size_t round_up(size_t n) const { return gran_ ? (n + gran_ - 1) / gran_ * gran_ : n; }
+    int dev_ = 0;
+    size_t max_tokens_ = 0, gran_ = 0;
+    std::vector<Region> regions_;
 };
 
 class PoolArena {
 public:
-    bool init(int, size_t, size_t = 0) { return false; }
-    uint8_t* base() const { return nullptr; }
-    size_t mapped_bytes() const { return 0; }
-    size_t reserved_bytes() const { return 0; }
-    size_t trim_to(size_t) { return 0; }
-    size_t grow_to(size_t) { return 0; }
-    void release_all() {}
+    ~PoolArena() { release_all(); }
+    bool init(int dev, size_t bytes, size_t chunk_hint = 16ull << 20) {
+        release_all();
+        dev_ = dev;
+        gran_ = hip_vmm_granularity(dev);
+        if (gran_ == 0 || bytes == 0) return false;
+        chunk_ = round_up(std::max(gran_, chunk_hint));
+        reserved_ = round_up(bytes);
+        void* p = nullptr;
+        if (hipMemAddressReserve(&p, reserved_, gran_, nullptr, 0) != hipSuccess) { va_ = nullptr; reserved_ = 0; return false; }
+        va_ = static_cast<uint8_t*>(p);
+        if (grow_to(reserved_) < bytes) { release_all(); return false; }
+        return true;
+    }
+    bool reserve_only(int dev, size_t bytes, size_t chunk_hint) {
+        release_all();
+        dev_ = dev;
+        gran_ = hip_vmm_granularity(dev);
+        if (gran_ == 0 || bytes == 0) return false;
+        chunk_ = round_up(std::max(gran_, chunk_hint));
+        reserved_ = round_up(bytes);
+        void* p = nullptr;
+        if (hipMemAddressReserve(&p, reserved_, gran_, nullptr, 0) != hipSuccess) { va_ = nullptr; reserved_ = 0; return false; }
+        va_ = static_cast<uint8_t*>(p);
+        return true;
+    }
+    uint8_t* base() const { return va_; }
+    size_t mapped_bytes() const { return mapped_; }
+    size_t reserved_bytes() const { return reserved_; }
+    size_t granule() const { return gran_; }
+
+    size_t trim_to(size_t keep_bytes) {
+        if (!va_) return 0;
+        const size_t keep = round_up(keep_bytes);
+        size_t freed = 0;
+        while (!chunks_.empty() && chunks_.back().off >= keep) {
+            const Chunk c = chunks_.back();
+            chunks_.pop_back();
+            hipMemUnmap(va_ + c.off, c.size);
+            hipMemRelease(c.h);
+            mapped_ = c.off;
+            freed += c.size;
+        }
+        return freed;
+    }
+
+    size_t grow_to(size_t target_bytes) {
+        if (!va_) return 0;
+        const size_t target = std::min(reserved_, round_up(target_bytes));
+        while (mapped_ < target) {
+            const size_t add = std::min(chunk_, target - mapped_);
+            hipMemAllocationProp prop{};
+            prop.type = hipMemAllocationTypePinned;
+            prop.location.type = hipMemLocationTypeDevice;
+            prop.location.id = dev_;
+            hipMemGenericAllocationHandle_t h = nullptr;
+            if (hipMemCreate(&h, add, &prop, 0) != hipSuccess) break;
+            if (hipMemMap(va_ + mapped_, add, 0, h, 0) != hipSuccess) { hipMemRelease(h); break; }
+            hipMemAccessDesc d{};
+            d.location = prop.location;
+            d.flags = hipMemAccessFlagsProtReadWrite;
+            if (hipMemSetAccess(va_ + mapped_, add, &d, 1) != hipSuccess) {
+                hipMemUnmap(va_ + mapped_, add);
+                hipMemRelease(h);
+                break;
+            }
+            chunks_.push_back({h, mapped_, add});
+            mapped_ += add;
+        }
+        return mapped_;
+    }
+
+    void release_all() {
+        if (!va_) return;
+        trim_to(0);
+        hipMemAddressFree(va_, reserved_);
+        va_ = nullptr;
+        reserved_ = 0;
+        mapped_ = 0;
+    }
+
+private:
+    struct Chunk { hipMemGenericAllocationHandle_t h; size_t off, size; };
+    size_t round_up(size_t n) const { return gran_ ? (n + gran_ - 1) / gran_ * gran_ : n; }
+    int dev_ = 0;
+    uint8_t* va_ = nullptr;
+    size_t gran_ = 0, chunk_ = 0, reserved_ = 0, mapped_ = 0;
+    std::vector<Chunk> chunks_;
 };
+
 }  // namespace ncx
 #else
 #include <cuda.h>
@@ -176,6 +397,18 @@ public:
         const auto& a = strata::nemochonk::NcVmmApi::get();
         if (a.reserve(&va_, reserved_, gran_, 0, 0) != CUDA_SUCCESS) { va_ = 0; reserved_ = 0; return false; }
         if (grow_to(reserved_) < bytes) { release_all(); return false; }
+        return true;
+    }
+    // reserve the addresses only: grow_to() maps memory as the caller needs it
+    bool reserve_only(int dev, size_t bytes, size_t chunk_hint) {
+        release_all();
+        dev_ = dev;
+        gran_ = (size_t)strata::nemochonk::nc_vmm_granularity(dev);
+        if (gran_ == 0 || bytes == 0) return false;
+        chunk_ = round_up(std::max(gran_, chunk_hint));
+        reserved_ = round_up(bytes);
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        if (a.reserve(&va_, reserved_, gran_, 0, 0) != CUDA_SUCCESS) { va_ = 0; reserved_ = 0; return false; }
         return true;
     }
     uint8_t* base() const { return reinterpret_cast<uint8_t*>(va_); }

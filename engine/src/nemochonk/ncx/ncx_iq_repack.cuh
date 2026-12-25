@@ -1,7 +1,7 @@
 // ncx_iq_repack.cuh - Cleanroom lossless VRAM-headroom IQ* -> 144 B R4 repacker for NemoChonk GSQ-RCO.
 // Included by ncx_kernels.cu inside namespace ncx (after ncx_codec.cuh).
 //
-// Repacks IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S blocks into 16-byte-aligned 144 B / 256-weight
+// Repacks IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S blocks into 16-byte-aligned 144 B / 256-weight
 // RepackR4Block tiles (DC_R4_IQ3S_32 .. DC_R4_IQ1_16), eliminating all codebook LUT loads, unaligned
 // accesses, and bit-packed sign/scale extraction while remaining 100% mathematically lossless.
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
@@ -212,6 +212,21 @@ __global__ void __launch_bounds__(256) k_repack_iq_to_r4(
                 const int8_t v1 = static_cast<int8_t>((gv2.y >> (8 * j)) & 0xFFu);
                 q[l * 8 + j]     = static_cast<uint8_t>(enc_iq1(v0, neg_d[l]));
                 q[l * 8 + j + 4] = static_cast<uint8_t>(enc_iq1(v1, neg_d[l]));
+            }
+        }
+    } else if constexpr (SRC_CODE == DC_IQ1_S) {
+        const uint8_t* blk = src + b_idx * 50;
+        const uint16_t h = iq_rd16(blk + 34 + ib * 2);
+        if (ib == 0) { out.d_super = iq_fp16(iq_rd16(blk)) * 0.125f; out.reserved = 0u; }
+        out.sc[ib] = static_cast<uint8_t>(1u + 2u * ((h >> 12) & 7u));
+        const bool neg = (h & 0x8000u) != 0u;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 gv2 = iq_load_iq1s_u2(static_cast<uint32_t>(blk[2 + ib * 4 + l]) | (((static_cast<uint32_t>(h) >> (3 * l)) & 7u) << 8));
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                q[l * 8 + j]     = static_cast<uint8_t>(enc_iq1(static_cast<int8_t>((gv2.x >> (8 * j)) & 0xFFu), neg));
+                q[l * 8 + j + 4] = static_cast<uint8_t>(enc_iq1(static_cast<int8_t>((gv2.y >> (8 * j)) & 0xFFu), neg));
             }
         }
     }

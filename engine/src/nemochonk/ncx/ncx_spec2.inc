@@ -477,10 +477,9 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
         m.mpos = c_end;
         m.mpos_lo = std::max(m.mpos_lo, c_end);
     }
-    if (o + T - 1 >= first_cell - 1 || o + T == Pn) {
-        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-        have_prev = true;
-    }
+    // after every chunk: a checkpoint may be taken at its end, and the read that starts again from there begins with the cell of this row
+    CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+    have_prev = true;
 }
 
 // Chained autoregressive Fast Partial-MTP drafting (depth 1..7) using CUDA Graphs, anchor reuse, and adaptive miss/cost gating.
@@ -672,6 +671,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
             for (int r = 0; r <= K; ++r) {
                 am[r] = sampler(r);
+                if (!e.logits_finite()) break;  // the caller ends the answer; the rows after this one may be right
                 if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
                     ++n_acc;
                 } else {
@@ -684,6 +684,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
             // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
             for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
+            for (int r = 0; r <= n_acc; ++r) { e.h_amax = e.h_amax_rows[r]; if (!e.logits_finite()) break; }  // only the rows a token comes from: a refused draft may give anything
         }
     }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);

@@ -28,6 +28,7 @@ static inline ncx::MtpLmHeadView make_lm_view(const QLin& w) {
 }
 
 static inline bool lm_head_supported_by_proxy(const QLin& w) {
+    if (w.lay && w.lay != w.code) return false;  // raw no longer has the order of the file
     if (w.code == ncx::C_S8_K) return w.q != nullptr && w.sc != nullptr;
     if (w.code == ncx::C_S4_K) return w.raw != nullptr && w.sd != nullptr && w.su != nullptr;
     if (w.code == ncx::C_S3_K) return w.raw != nullptr && w.hi != nullptr && w.sd != nullptr && w.su != nullptr;
@@ -39,8 +40,14 @@ static inline bool lm_head_supported_by_proxy(const QLin& w) {
 bool Engine::load_dmtp(const std::string& path) {
     Mtp& m = mtp;
     std::string err;
-    if (!m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
-    if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
+    m.gguf = path == "gguf";  // the MTP block of the model file itself
+    if (m.gguf) {
+        if (pack.mtp_experts.size() != (size_t)NEXP) { std::fprintf(stderr, "--dmtp5 gguf: this model file has no MTP block\n"); return false; }
+    } else {
+        if (!m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
+        if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
+    }
+    const std::vector<ncx::Expert>& mex = m.gguf ? pack.mtp_experts : m.pack.experts;
     if (m.pack.have_e8p && !pack.have_e8p && d_e8p) {
         CK(cudaMemcpy(d_e8p, m.pack.e8p, 2048, cudaMemcpyHostToDevice));
     }
@@ -68,12 +75,30 @@ bool Engine::load_dmtp(const std::string& path) {
         ncx::Pack* orig;
         ~RestorePackPtr() { slot = orig; }
     } restore_p{P, &pack};
-    P = &m.pack;
+    P = m.gguf ? &pack : &m.pack;
     m.norm_e = up_bf16("mtp_norm_e.weight", 1, H);
     m.norm_h = up_bf16("mtp_norm_h.weight", 1, H);
     m.norm_out = up_bf16("mtp_norm.weight", 1, H);
     // Split mtp_linear [H, 2*H] into W_e [H, H] and W_h [H, H] in-place on GPU (zero extra steady VRAM!)
-    {
+    if (m.gguf) {  // a row = 24 blocks of 256 weights: 12 read the token, 12 read the state
+        const ncx::Tensor* t = need("mtp_linear.weight");
+        const size_t half = (size_t)ncx::matrix_bytes(t->code, 1, H);
+        if (!ncx::c2::trunk_supported(t->code, H, H) || t->bytes != half * 2 * H) { std::fprintf(stderr, "--dmtp5 gguf: eh_proj has a format this engine does not read\n"); return false; }
+        std::vector<uint8_t> hb(half * H);
+        for (int side = 0; side < 2; ++side) {
+            QLin& w = side ? m.lin_h : m.lin_e;
+            for (size_t r = 0; r < (size_t)H; ++r) std::memcpy(hb.data() + r * half, P->ptr(*t) + (2 * r + (size_t)side) * half, half);
+            w.N = H; w.K = H; w.code = t->code;
+            w.lay = ncx::c2::layout_for(t->code);
+            w.raw = dalloc<uint8_t>(ncx::c2::layout_bytes(w.lay, H, H), &bytes_trunk);
+            ensure_stage(hb.size());
+            CK(cudaMemcpy(d_stage, hb.data(), hb.size(), cudaMemcpyHostToDevice));
+            ncx::c2::launch_relayout(t->code, d_stage, w.raw, H, H, st);
+            CK(cudaStreamSynchronize(st));
+        }
+        ncx::c2::trunk_scratch(st);
+        if (st2) ncx::c2::trunk_scratch(st2);
+    } else {
         QLin lin_full = up_q("mtp_linear.weight", H, 2 * H);
         if (!lin_full.q || !lin_full.sc) {
             std::fprintf(stderr, "dmtp5: expected S8_K mtp_linear.weight\n");
@@ -97,8 +122,8 @@ bool Engine::load_dmtp(const std::string& path) {
     l.attn_norm = up_bf16(p + "attention_norm.weight", 1, H);
     Dsa& d = l.dsa;
     d.wq = up_q(p + "attention.wq.weight", ATT_HEADS * ATT_HD, H);
-    d.wk = up_bf16(p + "attention.wk.weight", ATT_HD, H);
-    d.wv = up_bf16(p + "attention.wv.weight", ATT_HD, H);
+    d.wk.bf = up_bf16(p + "attention.wk.weight", ATT_HD, H);
+    d.wv.bf = up_bf16(p + "attention.wv.weight", ATT_HD, H);
     d.wo = up_q(p + "attention.wo.weight", H, ATT_HEADS * ATT_HD);
     // Indexer-free MTP: skip all 7 attention.indexer.* tensors and full max_ctx BF16 kc/vc/ikc;
     // allocate bounded power-of-2 symmetric-INT8 NoPE KV ring instead (~4 MiB @ 8K, ~8 MiB @ 16K).
@@ -112,8 +137,9 @@ bool Engine::load_dmtp(const std::string& path) {
     l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
     l.gate = up_bf16(p + "gate.weight", NEXP, H);
     l.router_bias = up_f32(p + "router_biases", NEXP);
-    l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
-    l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
+    l.down.bf = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
+    l.up.bf = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
+    l.latent_norm = m.gguf ? up_bf16(p + "routed_expert_norm.weight", 1, LAT) : ones768;
     l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
     l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
     // Omit 4-slot LoRA / LiteTree adapter tensors (~6.2 MiB saved): chained autoregressive depth 2-3 runs directly on mtp_layers.0!
@@ -121,24 +147,24 @@ bool Engine::load_dmtp(const std::string& path) {
     int n_loaded_exp = 0;
     size_t mtp_exp_bytes = 0;
     {
-        if (m.pack.experts.size() != (size_t)NEXP) {
-            std::fprintf(stderr, "dmtp5: expected %d experts, found %zu\n", NEXP, m.pack.experts.size());
+        if (mex.size() != (size_t)NEXP) {
+            std::fprintf(stderr, "dmtp5: expected %d experts, found %zu\n", NEXP, mex.size());
             return false;
         }
         std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         std::vector<uint8_t> h_mask((size_t)NEXP, 0);
-        if (m.hot_experts < NEXP) {
+        if (m.hot_experts < NEXP || m.gguf) {
             std::vector<int> order((size_t)NEXP);
             std::iota(order.begin(), order.end(), 0);
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                return m.pack.experts[(size_t)a].p_hit > m.pack.experts[(size_t)b].p_hit;
+                return mex[(size_t)a].p_hit > mex[(size_t)b].p_hit;
             });
             std::vector<int> keep;
             keep.reserve((size_t)m.hot_experts);
             for (int i : order) {
                 if ((int)keep.size() >= m.hot_experts) break;
-                const ncx::Expert& x = m.pack.experts[(size_t)i];
-                if (x.c1 == ncx::C_MXFP4 && x.c2 == ncx::C_MXFP4) keep.push_back(i);
+                const ncx::Expert& x = mex[(size_t)i];
+                if (m.gguf || (x.c1 == ncx::C_MXFP4 && x.c2 == ncx::C_MXFP4)) keep.push_back(i);
             }
             if ((int)keep.size() < m.hot_experts) {
                 std::vector<uint8_t> seen_e((size_t)NEXP, 0);
@@ -152,17 +178,21 @@ bool Engine::load_dmtp(const std::string& path) {
             std::vector<size_t> offs(keep.size());
             for (size_t k = 0; k < keep.size(); ++k) {
                 offs[k] = tot;
-                tot += ((size_t)m.pack.experts[(size_t)keep[k]].bytes + 255u) & ~(size_t)255u;
+                tot += ((size_t)mex[(size_t)keep[k]].bytes + 255u) & ~(size_t)255u;
             }
             m.d_sec4 = dalloc<uint8_t>(tot, &bytes_experts);
             mtp_exp_bytes = tot;
             std::vector<uint8_t> hb;
             for (size_t k = 0; k < keep.size(); ++k) {
                 const int e = keep[k];
-                const ncx::Expert& x = m.pack.experts[(size_t)e];
+                const ncx::Expert& x = mex[(size_t)e];
                 hb.resize(x.bytes);
-                if (!m.pack.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
+                if (m.gguf) {  // two tensors in the file
+                    std::memcpy(hb.data(), pack.map + x.off, x.w1_raw_bytes);
+                    std::memcpy(hb.data() + x.w2off, pack.map + x.w2_file_off, x.w2_raw_bytes);
+                } else if (!m.pack.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
                 CK(cudaMemcpy(m.d_sec4 + offs[k], hb.data(), x.bytes, cudaMemcpyHostToDevice));
+                if (m.gguf) pack.cool_expert(x);  // read once
                 uint16_t fl = x.flags;
                 if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
                 if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
@@ -275,7 +305,8 @@ bool Engine::load_dmtp(const std::string& path) {
         CK(cudaStreamSynchronize(st));
         CK(cudaFree(d_base_toks));
     }
-    m.pack.release_sec1();
+    if (!m.gguf) m.pack.release_sec1();
+    if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }
     m.scratch_rows = std::max(8, std::min(Tmax, 128));
     const size_t T = (size_t)m.scratch_rows;
     m.pe = dalloc<bf16>(T * H);
@@ -295,7 +326,7 @@ bool Engine::load_dmtp(const std::string& path) {
     m.mtp_dual_stream = (st2 != nullptr) && (std::getenv("NCX_MTP_DUAL") && std::atoi(std::getenv("NCX_MTP_DUAL")) != 0);
 #else
     m.mtp_graphs_on = use_graph && acfg.graphs && !(std::getenv("NCX_MTP_NO_GRAPH") && std::atoi(std::getenv("NCX_MTP_NO_GRAPH")) != 0);
-    m.mtp_dual_stream = (st2 != nullptr) && !(std::getenv("NCX_MTP_NO_DUAL") && std::atoi(std::getenv("NCX_MTP_NO_DUAL")) != 0);
+    m.mtp_dual_stream = (st2 != nullptr) && acfg.shortcut_overlap && !(std::getenv("NCX_MTP_NO_DUAL") && std::atoi(std::getenv("NCX_MTP_NO_DUAL")) != 0);
 #endif
     // Zero-history compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (saves ~208 MiB VRAM)
     std::vector<ncx::GdpCommitDesc> cdesc;
@@ -434,19 +465,19 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, 1, NEXP, H, st2);
         ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st2);
-        nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
-        ncx::set_gguf_iq_experts(false);
+        nc_bf16_linear(cb, d_shortcut, l.down.bf, d_latent, 1, LAT, H, st2);
+        ncx::set_gguf_iq_experts(m.gguf);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
         ncx::set_gguf_iq_experts(pack.is_gguf);
-        nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st2);
-        nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st2);
+        nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, 1, LAT, EPS, st2);
+        nc_bf16_linear(cb, d_znorm, l.up.bf, d_routed_out, 1, H, LAT, st2);
         CK(cudaEventRecord(ev_join, st2));
     }
 
     if (!reuse_row) {
         nc_rmsnorm_bf16(u0_ptr, l.attn_norm, d_normed, 1, H, EPS, st);
-        nc_bf16_linear(cb, d_normed, d.wk, d_dsa_k, 1, ATT_HD, H, st);
-        nc_bf16_linear(cb, d_normed, d.wv, d_dsa_v, 1, ATT_HD, H, st);
+        nc_bf16_linear(cb, d_normed, d.wk.bf, d_dsa_k, 1, ATT_HD, H, st);
+        nc_bf16_linear(cb, d_normed, d.wv.bf, d_dsa_v, 1, ATT_HD, H, st);
         ncx::launch_mtp_kv_ring_append(d_dsa_k, d_dsa_v, m.kc_i8, m.vc_i8, m.ks_f32, m.vs_f32,
                                        m.d_ring_meta, 0, 1, m.W_mtp, st);
     }
@@ -466,12 +497,12 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, 1, NEXP, H, st);
         ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
-        nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
-        ncx::set_gguf_iq_experts(false);
+        nc_bf16_linear(cb, d_shortcut, l.down.bf, d_latent, 1, LAT, H, st);
+        ncx::set_gguf_iq_experts(m.gguf);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
         ncx::set_gguf_iq_experts(pack.is_gguf);
-        nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st);
-        nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st);
+        nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, 1, LAT, EPS, st);
+        nc_bf16_linear(cb, d_znorm, l.up.bf, d_routed_out, 1, H, LAT, st);
     }
 
     ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, h_out, 1, H, EPS, st);
@@ -562,10 +593,10 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     bf16_linear(d_shortcut, l.gate, d_router, N, NEXP, H);
     ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
     bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
-    ncx::set_gguf_iq_experts(false);
+    ncx::set_gguf_iq_experts(m.gguf);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
     ncx::set_gguf_iq_experts(pack.is_gguf);
-    nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
+    nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, N, LAT, EPS, st);
     bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
     qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
@@ -576,8 +607,13 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
 void Engine::argmax_rows(int n, int* out) {
     for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
     int32_t r[8] = {};
+    float v[8] = {};
     CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(v, d_amax_val, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
+    ncx_launched("the choice of the tokens of a window");
+    h_amax = v[0];
+    for (int i = 0; i < n; ++i) h_amax_rows[i] = v[i];
     for (int i = 0; i < n; ++i) out[i] = (int)r[i];
 }
 
