@@ -109,13 +109,16 @@ if is_nc:
     env.setdefault("NCX_CPU_ISA", "avx2")
     env.setdefault("NCX_CPU_PIN", "1")
     env.setdefault("NCX_CPU_REST", "1")
+    env.setdefault("NCX_EARLY", "1")
     env.setdefault("NCX_ELASTIC_KV", "1")
     env.setdefault("NCX_KV_MARGIN_MIB", "128")
     env.setdefault("NCX_RAM_KEEP_GIB", "1.5")
+    env.setdefault("NCX_PP_CHUNK", "1024")
+    env.setdefault("NCX_PP_STAGE", "32,128")
     env.setdefault("NCX_HIP_RDNA1_FP16", "1")
     env.setdefault("NCX_C2_ASSIST_R", "0.50")
     cfg["env"] = env
-    engine_mode = "nemochonk"
+    engine_mode = "strata"
 else:
     if not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
         cfg["exe"] = strata_exe

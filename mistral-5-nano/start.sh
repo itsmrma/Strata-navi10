@@ -47,7 +47,7 @@ fi
 
 cd "$REPO_ROOT/terminal"
 exec "$PYTHON_BIN" -m serve.server \
-    --engine nemochonk \
+    --engine strata \
     --config "$CONFIG_FILE" \
     --host "$HOST" \
     --port "$PORT" \

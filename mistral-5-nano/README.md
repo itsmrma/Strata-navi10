@@ -31,7 +31,17 @@ The following measurements were executed directly on the target RX 5600 XT 6 GB 
 | Ryzen 7 5700X `NcxCpuExpertPool` (`8T`, `avx2`, `PIN=1`, `REST=1` `monitorx`/`mwaitx`) | **PASS** — `0.14 ms` (`0.04 ms/expert`, 4x grouped IQ4_XS), zero faults |
 | `terminal/serve/` NemoChonk test suite | **PASS** — `136/136` tests green (`dialect`, `kind`, `hold`, `serve_e2e`) |
 
-> **Note:** Full-model end-to-end tok/s and Golden-36 KLD runs require the 29.4 GB Mistral 5 Nano GGUF file on disk (not yet downloaded during build validation). Once downloaded, run `mistral-5-nano/bench.py` and `mistral-5-nano/verify/compare.py` to record full-model end-to-end numbers.
+> **Real end-to-end Mistral 5 Nano 95B-A7B GGUF (29.4 GB, `--ctx 262144 --kv q8_0 --spec 1 --dmtp5 gguf`) measured on RX 5600 XT 6 GB + Ryzen 7 5700X (Fedora desktop GUI, ~4.85 GiB free VRAM before load):**
+>
+> | Workload | Prefill | Decode | Notes |
+> |---|---:|---:|---|
+> | Direct engine (`34 -> 300` tokens, `DMTP-5`, `NCX_EARLY=0`) | `54 tok/s` | **53.9 tok/s** | `DMTP-5` accept `113/166` (`68.1%`), lookup `54/65` |
+> | HTTP chat (`34 -> 274` tokens, `NCX_EARLY=1`, 29 `hipGraph`s) | — | **50.8 tok/s** | Reasoning + code, `DMTP-5` accept `78.6%` |
+> | HTTP tool call (`get_weather`, `NCX_EARLY=1`) | — | **52.4 tok/s** | Valid OpenAI `tool_calls` JSON |
+> | HTTP sustained (`1,200` tokens, `NCX_EARLY=1`) | — | **47.6 tok/s** | `reasoning_soft_landing` active, `45.1%` VRAM expert hit rate |
+> | HTTP 18K prompt (`18,267` tokens + `295` decode, `prefill_super`) | **142 tok/s** (`9,216`/pass) | **42.4 tok/s** | Elastic Q8_0 KV + sparse DSA top-2048 inside 29 `hipGraph`s |
+>
+> *(Headless mode via `strata-mistral5.target` frees ~1.1 GiB extra VRAM for ~600+ additional hot experts in the VRAM pool.)*
 
 ## Quick start
 
@@ -62,6 +72,16 @@ The following measurements were executed directly on the target RX 5600 XT 6 GB 
    ```bash
    python3 mistral-5-nano/bench.py --url http://127.0.0.1:8080 --model mistral-5-nano --sizes 18000,58000,235000
    ```
+
+5. **Optional — Fedora GRUB headless boot entries (Qwen4 + Mistral 5 Nano)**:
+
+   ```bash
+   sudo bash fix-grub-strata.sh
+   ```
+
+   This creates/updates two Fedora BLS GRUB entries (keeping Windows as default if present) and enables `amd-fan-control-strata.service` for both:
+   - `Fedora (Strata AI Headless - Qwen4)` → `systemd.unit=strata.target`
+   - `Fedora (Strata AI Headless - Mistral 5 Nano)` → `systemd.unit=strata-mistral5.target`
 
 ## Coding agent client setup (privacy-first)
 

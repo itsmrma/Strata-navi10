@@ -37,8 +37,13 @@ if [[ ! -x "$ENGINE_BIN" ]]; then
 fi
 
 mkdir -p "$DATA_DIR"
-echo "[mistral-5-nano/setup] Extracting Tekken v15 tokenizer from GGUF..."
-"$PYTHON_BIN" -X utf8 -I -B "$SCRIPT_DIR/tokenizer_from_gguf.py" "$MODEL_PATH" "$TOK_DIR"
+if [[ -f "$TOK_DIR/vocab.json" && -f "$TOK_DIR/chat_template.jinja" && "${FORCE_TOKENIZER:-0}" != "1" ]]; then
+    echo "[mistral-5-nano/setup] Tokenizer already present in $TOK_DIR (set FORCE_TOKENIZER=1 to regenerate)."
+else
+    echo "[mistral-5-nano/setup] Extracting Tekken v15 tokenizer from GGUF..."
+    rm -rf "$TOK_DIR"
+    "$PYTHON_BIN" -X utf8 -I -B "$SCRIPT_DIR/tokenizer_from_gguf.py" "$MODEL_PATH" "$TOK_DIR"
+fi
 
 echo "[mistral-5-nano/setup] Writing $CFG_OUT ..."
 "$PYTHON_BIN" - "$SCRIPT_DIR/config.json" "$CFG_OUT" "$ENGINE_BIN" "$MODEL_PATH" "$TOK_DIR" "$SCRIPT_DIR/experts.profile" <<'PYEOF'
