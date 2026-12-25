@@ -38,6 +38,11 @@ inline bool gfx_arch_is_gfx12_wmma(const char* gcn) { return gfx_arch_is(gcn, "g
 /// Strix Halo (Ryzen AI Max, RDNA3.5): the part the gfx1151 defaults (docs/STRIX_HALO.md) are measured on.
 inline bool gfx_arch_is_gfx1151(const char* gcn) { return gfx_arch_is(gcn, "gfx1151"); }
 
+/// RDNA1 (RX 5600 XT / 5700 / 5700 XT = gfx1010, Radeon Pro = gfx1011, RX 5500 = gfx1012).
+inline bool gfx_arch_is_gfx101x(const char* gcn) {
+    return gfx_arch_is(gcn, "gfx1010") || gfx_arch_is(gcn, "gfx1011") || gfx_arch_is(gcn, "gfx1012");
+}
+
 /// RDNA2 (RX 6800 / 6900 = gfx1030, RX 6700 XT = gfx1031, RX 6600 = gfx1032, ... gfx1036): the gfx103x defaults
 /// measured on an RX 6700 XT (gfx1031).
 inline bool gfx_arch_is_gfx103x(const char* gcn) { return gcn != nullptr && std::strncmp(gcn, "gfx103", 6) == 0; }

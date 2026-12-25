@@ -14,6 +14,8 @@
 #include "strata/platform/cpu_relax.hpp"
 #if defined(_MSC_VER)
 #include <intrin.h>   // __cpuidex, __rdtsc (STRATA_POOL_UMWAIT)
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <cpuid.h>    // __get_cpuid (STRATA_POOL_MWAITX)
 #endif
 
 #include <cstdio>
@@ -101,6 +103,35 @@ unsigned umwait_state() {
 // (a wait that has lasted that long is a GPU phase, a draft or a prompt read, where a slower wake costs little).
 uint64_t umwait_escalate() {
     static const uint64_t c = [] { const char* e = std::getenv("STRATA_POOL_UMWAIT_ESC"); return e ? (uint64_t) (std::max)(0LL, std::atoll(e)) : (uint64_t) 0; }();
+    return c;
+}
+
+// STRATA_POOL_MWAITX=<TSC cycles|1|0> (AMD Zen user-space MONITORX/MWAITX, CPUID 0x80000001 ECX bit 29):
+// Parked workers wait on `epoch_`'s cache line in C1 with a bounded timer (~50 us at 170000 cycles) instead of
+// burning spin power or falling into futex sleep between MoE layers.  Sub-microsecond wakeup on host publish.
+// Default ON on Linux x86-64 AMD Zen when WAITPKG UMWAIT is not active; STRATA_POOL_MWAITX=0 restores _mm_pause spin.
+uint32_t mwaitx_cycles() {
+    static const uint32_t c = []() -> uint32_t {
+        if (umwait_cycles() != 0) return 0u;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+        const char* e = std::getenv("STRATA_POOL_MWAITX");
+        if (e != nullptr && (e[0] == '0' || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0)) return 0u;
+        unsigned int a = 0, b = 0, cx = 0, d = 0;
+        if (!__get_cpuid(0x80000000u, &a, &b, &cx, &d) || a < 0x80000001u) return 0u;
+        if (!__get_cpuid(0x80000001u, &a, &b, &cx, &d) || ((cx >> 29) & 1u) == 0u) return 0u;
+        uint32_t cyc = 170000u;   // ~50 us on ~3.4-4.6 GHz Zen 3/4/5
+        if (e != nullptr && e[0] != '\0' && std::strcmp(e, "1") != 0 && std::strcmp(e, "auto") != 0) {
+            const long long v = std::atoll(e);
+            if (v <= 0) return 0u;
+            cyc = (uint32_t) std::min<long long>(v, 10000000LL);
+        }
+        std::fprintf(stderr, "strata: STRATA_POOL_MWAITX: AMD Zen parked workers rest with MONITORX/MWAITX (%u cycles; STRATA_POOL_MWAITX=0 disables)\n",
+                     (unsigned) cyc);
+        return cyc;
+#else
+        return 0u;
+#endif
+    }();
     return c;
 }
 
@@ -1256,7 +1287,8 @@ void ExpertPool::worker(int id) {
         // every 1024 pauses, so the spin itself is unchanged.
         const auto parked_at = std::chrono::steady_clock::now();
         uint32_t spins = 0;
-        const uint64_t um = umwait_cycles();
+        [[maybe_unused]] const uint64_t um = umwait_cycles();
+        [[maybe_unused]] const uint32_t mw = mwaitx_cycles();
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
         const uint64_t um_esc = umwait_escalate();
         const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
@@ -1271,6 +1303,14 @@ void ExpertPool::worker(int id) {
                 const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
                 _umwait(st, now + um);
                 if ((++spins & 15u) != 0) continue;   // each wait is ~um cycles: look at the clock more often
+            } else
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+            if (mw != 0u) {   // STRATA_POOL_MWAITX: AMD Zen C1 rest on epoch_'s cache line, raw opcodes (no -mmwaitx needed)
+                asm volatile(".byte 0x0f, 0x01, 0xfa" :: "a"(&epoch_), "c"(0u), "d"(0u) : "memory");
+                if (epoch_.load(std::memory_order_acquire) != seen) break;
+                if (stop_.load(std::memory_order_relaxed)) return;
+                asm volatile(".byte 0x0f, 0x01, 0xfb" :: "a"(0u), "b"(mw), "c"(2u) : "memory");
+                if ((++spins & 15u) != 0) continue;   // each rest is up to ~50 us: check spin_before_sleep_ more often
             } else
 #endif
             {

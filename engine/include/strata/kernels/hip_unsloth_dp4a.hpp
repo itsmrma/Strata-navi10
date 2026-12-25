@@ -83,9 +83,10 @@ inline HipExpertLayout hip_make_expert_layout(int gu_type, int d_type, int64_t n
 }
 
 #if defined(__HIPCC__)
+#include "strata/hip_compat/dp4a_rdna1.hpp"
 
 // ===========================================================================
-// RDNA2 / RDNA3 / RDNA3.5 / RDNA4 Wave32 device primitives
+// RDNA1 / RDNA2 / RDNA3 / RDNA3.5 / RDNA4 Wave32 device primitives
 // ===========================================================================
 
 __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
@@ -96,6 +97,8 @@ __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
 #elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__)) && \
       __has_builtin(__builtin_amdgcn_sdot4)
     return __builtin_amdgcn_sdot4(a, b, c, false);
+#elif (defined(__gfx1010__) || defined(__gfx1012__)) && !defined(STRATA_AMD_COMMUNITY_DOT_OFF)
+    return strata::hip_compat::dp4a_rdna1(a, b, c);
 #else
     const uint32_t ua = static_cast<uint32_t>(a);
     const uint32_t ub = static_cast<uint32_t>(b);

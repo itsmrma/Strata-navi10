@@ -5723,7 +5723,9 @@ int main(int argc, char** argv) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, primary_device) == cudaSuccess &&
             !p.integrated && p.warpSize == 32 &&
-            strata::kernels::gfx_arch_is_gfx103x(p.gcnArchName)) {
+            (strata::kernels::gfx_arch_is_gfx103x(p.gcnArchName) ||
+             strata::kernels::gfx_arch_is_gfx101x(p.gcnArchName))) {
+            const bool is_rdna1 = strata::kernels::gfx_arch_is_gfx101x(p.gcnArchName);
             auto set_rdna2_default = [](const char* name, const char* val) {
                 if (::strata::program::RuntimeConfig::value(name) != nullptr) return;
 #if defined(_WIN32)
@@ -5744,8 +5746,10 @@ int main(int argc, char** argv) {
                 {"STRATA_FUSE_WAIT", "1"},
                 {"STRATA_FUSE_HITS", "1"},
             };
-            for (const auto& kv : kRdna2Perf)
+            for (const auto& kv : kRdna2Perf) {
+                if (is_rdna1 && std::strcmp(kv[0], "STRATA_HIP_EXP8") == 0) continue;
                 if (rdna2_full || std::strcmp(kv[0], "STRATA_GR_RDNA") != 0) set_rdna2_default(kv[0], kv[1]);
+            }
 #if defined(STRATA_Q4_OPT)
             // FX-AMD-PERF (#10214, #10187): the cost-aware MTP window in the HIP Qwen4 (q4_lite) build, as on discrete RDNA3 (gfx11_extra.hpp): it only changes
             // which drafts are tried, every draft is verified.  RX 6700 XT, Compact, same prompts, decode 64 / 4K / 16K: 41.1 / 42.3 / 39.6 -> 44.1 / 47.0 / 44.5 tok/s,
@@ -5753,10 +5757,10 @@ int main(int argc, char** argv) {
             set_rdna2_default("STRATA_SPEC_COST", "1");
 #endif
             if (rdna2_full)
-                std::fprintf(stderr, "strata: RDNA2 perf preset ON (STRATA_RDNA2_PERF=1, %s)\n", p.gcnArchName);
+                std::fprintf(stderr, "strata: %s perf preset ON (STRATA_RDNA2_PERF=1, %s)\n", is_rdna1 ? "RDNA1" : "RDNA2", p.gcnArchName);
             else
-                std::fprintf(stderr, "strata: RDNA2 perf preset ON without STRATA_GR_RDNA (the %s default; STRATA_RDNA2_PERF=0 turns it off, =1 adds "
-                                     "STRATA_GR_RDNA)\n", p.gcnArchName);
+                std::fprintf(stderr, "strata: %s perf preset ON without STRATA_GR_RDNA (the %s default; STRATA_RDNA2_PERF=0 turns it off, =1 adds "
+                                     "STRATA_GR_RDNA)\n", is_rdna1 ? "RDNA1" : "RDNA2", p.gcnArchName);
         }
     }
 #endif

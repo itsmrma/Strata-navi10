@@ -2,6 +2,7 @@
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/amd_community.hpp"
+#include "strata/core/gfx101_extra.hpp"
 #include "strata/core/gfx103_extra.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/gfx12_extra.hpp"
@@ -441,6 +442,42 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                 std::fprintf(stderr, "strata: gfx11 (RDNA3): exact parallel-request switches on for %d batch slots (STRATA_GFX11_DEFAULTS=0 turns them off; a switch you set is kept): ",
                              batch_slots);
                 for (size_t i = 0; i < par11.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", par11[i].c_str() + 7);
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
+    {   // discrete RDNA1 (gfx1010 / gfx1011 / gfx1012, gfx101_extra.hpp); strictly separate from gfx103 / gfx11 / gfx12
+#if defined(_WIN32)
+        const bool win101 = true;
+#else
+        const bool win101 = false;
+#endif
+        if (!integrated) {
+            std::vector<std::string> ex101;
+            for (const auto& kv : gfx101_discrete_exact_env(gcn_arch, win101)) {
+                if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                set_default(kv);
+                ex101.push_back(kv.first);
+            }
+            if (!ex101.empty()) {
+                std::fprintf(stderr, "strata: gfx101 (RDNA1): %zu exact speed switches on by default (STRATA_GFX101_DEFAULTS=0 turns them off; a switch you set is kept): ",
+                             ex101.size());
+                for (size_t i = 0; i < ex101.size(); ++i) {
+                    const char* nm = std::strncmp(ex101[i].c_str(), "STRATA_", 7) == 0 ? ex101[i].c_str() + 7 : ex101[i].c_str();
+                    std::fprintf(stderr, "%s%s", i ? " " : "", nm);
+                }
+                std::fprintf(stderr, "\n");
+            }
+            std::vector<std::string> f101;
+            for (const auto& kv : gfx101_discrete_fast_env(gcn_arch)) {
+                if (std::getenv(kv.first.c_str()) != nullptr) continue;
+                set_default(kv);
+                f101.push_back(kv.first);
+            }
+            if (!f101.empty()) {
+                std::fprintf(stderr, "strata: gfx101 (RDNA1): %zu fast decode/prompt switches on by default (STRATA_GFX101_FAST_DEFAULTS=0 or STRATA_GFX101_DEFAULTS=0 turns them off; NAME=0 turns one off): ",
+                             f101.size());
+                for (size_t i = 0; i < f101.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", f101[i].c_str() + 7);
                 std::fprintf(stderr, "\n");
             }
         }

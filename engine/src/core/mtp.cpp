@@ -1482,20 +1482,25 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         bool have_vocab = read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0;
         const bool force_mtp_sub = std::getenv("STRATA_RDNA23_MTP_SUB") != nullptr &&
                                    std::getenv("STRATA_RDNA23_MTP_SUB")[0] == '1';
-        if (!have_vocab && n_vocab_ >= 200000 &&
-            strata::core::rdna23_active_for(device_) && (!strata::core::rdna23_exact() || force_mtp_sub) &&
-            std::getenv("STRATA_RDNA23_NO_MTP_SUB") == nullptr) {
+        const char* bpe_pref_env = std::getenv("STRATA_MTP_BPE_PREFIX");
+        const int64_t bpe_pref_n = (bpe_pref_env != nullptr && bpe_pref_env[0] != '\0') ? std::atoll(bpe_pref_env) : 0;
+        const bool rdna23_sub = strata::core::rdna23_active_for(device_) && (!strata::core::rdna23_exact() || force_mtp_sub) &&
+                                std::getenv("STRATA_RDNA23_NO_MTP_SUB") == nullptr;
+        if (!have_vocab && n_vocab_ >= 200000 && (rdna23_sub || bpe_pref_n >= 4096)) {
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (1600ull << 20)) {
-                const int64_t prefix_n = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(device_))
-                    ? int64_t(49152) : int64_t(32768);
+            const uint64_t min_free = rdna23_sub ? (1600ull << 20) : (320ull << 20);
+            const uint64_t headroom = rdna23_sub ? (1536ull << 20) : (256ull << 20);
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= min_free) {
+                const int64_t prefix_n = bpe_pref_n >= 4096
+                    ? bpe_pref_n
+                    : (strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(device_)) ? int64_t(49152) : int64_t(32768));
                 const int64_t tail_start = std::min<int64_t>(248000, n_vocab_);
                 const int64_t p_end = std::min<int64_t>(prefix_n, tail_start);
                 const int64_t n_tok = p_end + (n_vocab_ - tail_start);
                 const int64_t row_bytes = (int64_t) head->row_bytes();
                 const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
                 const uint64_t need_bytes = (uint64_t) n_tok * ((uint64_t) head_cap + 4ull);
-                if (n_tok > 0 && free_b > need_bytes + (1536ull << 20)) {
+                if (n_tok > 0 && free_b > need_bytes + headroom) {
                     std::vector<int32_t> v_ids;
                     v_ids.reserve((size_t) n_tok);
                     for (int32_t i = 0; i < (int32_t) p_end; ++i) v_ids.push_back(i);
@@ -1503,7 +1508,8 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     raw.resize(v_ids.size() * sizeof(int32_t));
                     std::memcpy(raw.data(), v_ids.data(), raw.size());
                     have_vocab = true;
-                    std::fprintf(stderr, "strata mtp: STRATA_RDNA23=1 BPE prefix draft head (%lld tokens, %.1f MiB)\n",
+                    std::fprintf(stderr, "strata mtp: %s BPE prefix draft head (%lld tokens, %.1f MiB)\n",
+                                 bpe_pref_n >= 4096 ? "STRATA_MTP_BPE_PREFIX" : "STRATA_RDNA23=1",
                                  (long long) n_tok, (double) need_bytes / 1048576.0);
                 }
             } else {
