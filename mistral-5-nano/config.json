@@ -22,7 +22,8 @@
     "NCX_KV_MARGIN_MIB": "128",
     "NCX_RAM_KEEP_GIB": "1.5",
     "NCX_SCRATCH_MAX": "16",
-    "NCX_PP_CHUNK": "1024",
+    "NCX_PP_CHUNK": "2048",
+    "NCX_PP_DEFER": "1",
     "NCX_PP_STAGE": "32,128",
     "NCX_PP_LM_MAX": "32768",
     "NCX_PP_FRAC": "0.92",
@@ -33,7 +34,7 @@
   },
   "engine_args": [
     "--kv", "q8_0",
-    "--tmax", "1024",
+    "--tmax", "512",
     "--spec", "1",
     "--dmtp5", "gguf",
     "--vram-reserve-mib", "192"

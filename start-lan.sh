@@ -102,7 +102,7 @@ if is_nc:
     args = set_flag("--ctx", str(cfg.get("context", 262144)))
     args = set_flag("--kv", "q8_0")
     if "--tmax" not in args:
-        args = set_flag("--tmax", "1024")
+        args = set_flag("--tmax", "512")
     if "--vram-reserve-mib" not in args:
         args = set_flag("--vram-reserve-mib", "192")
     env = dict(cfg.get("env", {}))
@@ -113,7 +113,8 @@ if is_nc:
     env.setdefault("NCX_ELASTIC_KV", "1")
     env.setdefault("NCX_KV_MARGIN_MIB", "128")
     env.setdefault("NCX_RAM_KEEP_GIB", "1.5")
-    env.setdefault("NCX_PP_CHUNK", "1024")
+    env.setdefault("NCX_PP_CHUNK", "2048")
+    env.setdefault("NCX_PP_DEFER", "1")
     env.setdefault("NCX_PP_STAGE", "32,128")
     env.setdefault("NCX_HIP_RDNA1_FP16", "1")
     env.setdefault("NCX_C2_ASSIST_R", "0.50")
