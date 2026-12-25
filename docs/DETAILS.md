@@ -594,6 +594,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `sampling` | the model card | Defaults for requests that leave sampling fields out, for example `{"temperature": 1.0, "top_p": 0.95, "top_k": 20}`. |
 | `aliases` | none | Extra model names listed in `/v1/models`, like llama-server's `--alias`. Any other name is still served. |
 | `max_tokens` | none | The answer cap, in tokens, for a request that names none: the number `/v1/models` publishes as `limit.output` and `/props` reports as `n_predict`, and the number such a request gets on all three APIs. A positive Chat setting from the web app wins over it; a request's own `max_tokens`, `max_completion_tokens` or `max_output_tokens` wins over both. A cap above the context room changes nothing. Anything but a positive whole number stops the server at start, so a typo does not vanish. Not passed to the engine: it has no default output cap. The `"max_tokens"` inside a `vision` block is another key and caps a picture's tokens. |
+| `opencc` | off | Opt-in Simplified↔Traditional Chinese streaming output filter via OpenCC (e.g. `"s2tw"`, `"s2twp"`, `"s2t"`, `"s2hk"`, `"tw2s"`, or a `.json` config path; also `--opencc` on the server command line, `STRATA_OPENCC`, or `serve/server_parts/opencc.txt`). Uses system `libopencc` or the Python `opencc` package when installed, leaving tool execution arguments, paths, commands, URLs and raw `/v1/completions` untouched while converting streamed prose, reasoning and user-facing tool dialog display fields (`question`, `header`, `label`, `description`, `title`, `hint`, `summary`, `message`, `prompt`). |
 | `fit_max_tokens` | `true` | A request whose `max_tokens` runs past the context gets it shortened to the room left. `false` (or `--no-fit-max-tokens`) returns 400 instead. A prompt that leaves no room is always refused. |
 | `engine_ready_s` | `900` | How long the engine may start without a sign of life, in seconds (`STRATA_ENGINE_READY_S` in the environment does the same; `0` = wait forever). A sign of life is a new line in the engine log or more bytes read from disk by the engine, and each one gives it another full period, so a big model read from a slow hard disk is not ended after 15 minutes while it is still loading; an engine that goes quiet for this long is ended (`the engine did not report READY within ... s`). The whole start ends after 2 hours (or 4 times this number if that is longer) whatever it prints. A start from the Terminal gives a model above 40 GB more (about 8 s per GB, at most 30 minutes) by writing this key into its run config. |
 | `engine_silence_s` | `300` | Ends the engine after this many seconds without a line during a request (`0` = wait forever). While a prompt is read, each chunk may take three times the previous one's time. |
@@ -1436,6 +1437,17 @@ that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP
 Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_V2T=1`, `STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1`
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
+
+### Q3_K and Q2_K prompt experts on NVIDIA and AMD
+
+In a CUDA or HIP `q4_lite` build, set `STRATA_EXPERT_I8_KQUANTS=1` to let the tiled int8 prompt kernels handle
+Q3_K gate/up or down weights at 2,048 hidden and 512 expert features, or `STRATA_EXPERT_I8_KQUANTS=2` to enable
+both Q3_K and Q2_K. This can change answers. Leave the variable unset or set it to `0` to keep the previous path.
+Other values also leave it off.
+
+Both projections must be supported. The usual prompt routing and Q4_K down restrictions still apply.
+`STRATA_EXPERT_I8=0`, `STRATA_Q4_OPT=0` and exact modes disable this path. Q3_K and Q2_K use tiles 2 to 4 as
+shared memory allows, even when you request tile 5 or 8.
 
 ### Adaptive split top-k on Ada and 68-SM Ampere (opt-in)
 

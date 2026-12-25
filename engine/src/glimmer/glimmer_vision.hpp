@@ -30,6 +30,8 @@ enum class VisionGpuMode : int {
 
 struct VisionTrace {
     int grid = 0;
+    int grid_w = 0;
+    int grid_h = 0;
     int n_patches = 0;
     int n_embd = 0;
     int n_layers = 0;
@@ -105,10 +107,9 @@ struct CudaVisionStateDeleter {
 using CudaVisionStatePtr = std::unique_ptr<CudaVisionState, CudaVisionStateDeleter>;
 
 bool cuda_vision_available() noexcept;
-bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid,
+bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid_w, int grid_h,
                         VisionGpuMode mode, bool capture_trace,
-                        CudaVisionStatePtr& state, GpuResult& out, std::string& err,
-                        const std::function<bool()>& should_cancel = nullptr);
+                        CudaVisionStatePtr& state, GpuResult& out, std::string& err);
 
 } // namespace vision_detail
 
@@ -131,6 +132,15 @@ public:
     int image_size() const { return image_size_; }
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
+
+    // Encode an in-memory PNG/JPEG/BMP byte buffer into [n_tokens, proj_dim] float32 embeddings.
+    bool encode_image_bytes(const uint8_t* bytes, size_t n_bytes, VisionImageResult& out, std::string& err,
+                            const std::function<bool()>& should_cancel = nullptr) const;
+
+    // Encode in-memory image bytes with optional per-stage trace capture (never alters arithmetic).
+    bool encode_image_bytes_traced(const uint8_t* bytes, size_t n_bytes, VisionImageResult& out,
+                                   VisionTrace* trace, std::string& err,
+                                   const std::function<bool()>& should_cancel = nullptr) const;
 
     // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings.
     // Optional `should_cancel` callback is polled periodically; if it returns true, encoding

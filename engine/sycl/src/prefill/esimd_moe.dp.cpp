@@ -38,6 +38,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/prefill/esimd_moe.hpp"
+#include "../qwen4_bmg.hpp"
 
 #ifdef STRATA_I8_NO_ESIMD
 // an AOT build for a device without the s8 8x16x32 DPAS (Alchemist, Xe-HPC): no ESIMD kernels, available() is false
@@ -179,9 +180,19 @@ SYCL_ESIMD_FUNCTION inline simd<float, 16> half_of(simd<uint32_t, 16> h16) {
     simd<float, 16> f = hh;
     return f;
 }
+constexpr int kBiasBits = 0x4B400000;
+constexpr float kBiasVal = 12582912.0f;
+
 SYCL_ESIMD_FUNCTION inline simd<int, 128> dpas_s8(simd<uint32_t, 128> b, simd<int, 64> a) {
     simd<int, 128> bi = b.template bit_cast_view<int>();
     return xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(simd<int, 128>(0), bi, a);
+}
+// Wave-2 kBiasBits FMA DPAS: 0-ULP bit-exact to float(dpas_s8(b, a)) for every 32-element s8 dot product
+// (|dot| <= 516,128 << 4,194,304) with zero int32->float conversion instructions!
+SYCL_ESIMD_FUNCTION inline simd<float, 128> dpas_s8_f32(simd<uint32_t, 128> b, simd<int, 64> a) {
+    simd<int, 128> bi = b.template bit_cast_view<int>();
+    simd<int, 128> raw = xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(simd<int, 128>(kBiasBits), bi, a);
+    return simd<float, 128>(raw.template bit_cast_view<float>()) - kBiasVal;
 }
 // sign nibble -> four negation bytes: (g ^ mask) + m negates the bytes whose sign bit is set (g is never 0xFF per byte)
 SYCL_ESIMD_FUNCTION inline simd<uint32_t, 16> apply_signs(simd<uint32_t, 16> g, simd<uint32_t, 16> nib) {
@@ -561,9 +572,9 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
                                 av = block_load<int, 64>(Xi + ((size_t) (tbase + i) * a.nkb + kb) * 64);
                                 dxv = block_load<float, 8>(a.dx + ((size_t) (tbase + i) * a.nkb + kb) * 8);
                             }
-                            simd<float, 128> tf = dpas_s8(fr0, av);
+                            simd<float, 128> tf = dpas_s8_f32(fr0, av);
                             if constexpr (HAS_MIN) {
-                                simd<float, 128> ts = dpas_s8(simd<uint32_t, 128>(0x01010101u), av);
+                                simd<float, 128> ts = dpas_s8_f32(simd<uint32_t, 128>(0x01010101u), av);
 #pragma unroll
                                 for (int r = 0; r < 8; ++r) {
                                     const float dxr = dxv[r];
@@ -578,7 +589,7 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
                                 }
                             }
                             if constexpr (NS == 2) {
-                                simd<float, 128> tg = dpas_s8(fr1, av);
+                                simd<float, 128> tg = dpas_s8_f32(fr1, av);
 #pragma unroll
                                 for (int r = 0; r < 8; ++r) {
                                     const float dxr = dxv[r];
@@ -697,9 +708,9 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
                             av = block_load<int, 64>(Xi + ((size_t) (tbase + i) * a.nkb + kb) * 64);
                             dxv = block_load<float, 8>(a.dx + ((size_t) (tbase + i) * a.nkb + kb) * 8);
                         }
-                        simd<float, 128> tf = dpas_s8(fr0, av);
+                        simd<float, 128> tf = dpas_s8_f32(fr0, av);
                         if constexpr (HAS_MIN) {
-                            simd<float, 128> ts = dpas_s8(simd<uint32_t, 128>(0x01010101u), av);
+                            simd<float, 128> ts = dpas_s8_f32(simd<uint32_t, 128>(0x01010101u), av);
 #pragma unroll
                             for (int r = 0; r < 8; ++r) {
                                 const float dxr = dxv[r];
@@ -714,7 +725,7 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
                             }
                         }
                         if constexpr (NS == 2) {
-                            simd<float, 128> tg = dpas_s8(fr1, av);
+                            simd<float, 128> tg = dpas_s8_f32(fr1, av);
 #pragma unroll
                             for (int r = 0; r < 8; ++r) {
                                 const float dxr = dxv[r];
@@ -987,7 +998,7 @@ void launch_gu_wg(sycl::queue& q, const GArgs args, int nrowblocks, uint32_t* pa
                                 av = slm_block_load<int, 64>(stage_off + i * 1024 + ib4 * 256, kAl16);
                                 dxv = slm_block_load<float, 8>(stage_off + L::ASZ + i * 128 + ib4 * 32, kAl16);
                             }
-                            simd<float, 128> tf = dpas_s8(fr0, av);
+                            simd<float, 128> tf = dpas_s8_f32(fr0, av);
                             if constexpr (HAS_MIN) {
                                 simd<float, 8> sqv = 32.f;
                                 if (!(a.dbg & 2))
@@ -1006,7 +1017,7 @@ void launch_gu_wg(sycl::queue& q, const GArgs args, int nrowblocks, uint32_t* pa
                                 }
                             }
                             if constexpr (NS == 2) {
-                                simd<float, 128> tg = dpas_s8(fr1, av);
+                                simd<float, 128> tg = dpas_s8_f32(fr1, av);
 #pragma unroll
                                 for (int r = 0; r < 8; ++r) {
                                     const float dxr = dxv[r];
@@ -1194,7 +1205,7 @@ void launch_dn_wg(sycl::queue& q, const GArgs args, int nrowblocks) {
                                 av = slm_block_load<int, 64>(stage_off + i * 1024 + ib4 * 256, kAl16);
                                 dxv = slm_block_load<float, 8>(stage_off + L::ASZ + i * 128 + ib4 * 32, kAl16);
                             }
-                            simd<float, 128> tf = dpas_s8(fr0, av);
+                            simd<float, 128> tf = dpas_s8_f32(fr0, av);
                             if constexpr (HAS_MIN) {
                                 simd<float, 8> sqv = 32.f;
                                 if (!(a.dbg & 2))
@@ -1213,7 +1224,7 @@ void launch_dn_wg(sycl::queue& q, const GArgs args, int nrowblocks) {
                                 }
                             }
                             if constexpr (NS == 2) {
-                                simd<float, 128> tg = dpas_s8(fr1, av);
+                                simd<float, 128> tg = dpas_s8_f32(fr1, av);
 #pragma unroll
                                 for (int r = 0; r < 8; ++r) {
                                     const float dxr = dxv[r];
@@ -1636,6 +1647,88 @@ struct DevProjWs {
     size_t cap_tok_x = 0, cap_tile_x = 0, cap_tile_h = 0, cap_meta_t = 0, cap_meta_rb = 0;
 };
 
+#ifdef STRATA_XMX_SG16
+// Each of the eight work items stages the activations for eight tokens.
+// All 128 output columns reuse the scaled activation sums for Q4_K's minimum.
+using DownStage = WgLayout<T_Q4K, 8>;
+ESIMD_INLINE void stage_q4k(const int8_t* h, const float* dh, int tile, int step, int lane) {
+    const int at = tile * 16 + step * 4;
+    const int base = (step & 1) * DownStage::STAGE;
+    // Issue the four loads before consuming the first block.
+    simd<int, 256> stage;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        stage.select<64, 1>(64 * j) = block_load<int, 64>(reinterpret_cast<const int*>(h) + (at + j) * 64, kAl16);
+    auto dx = block_load<float, 32>(dh + at * 8, kAl16);
+    slm_block_store<float, 32>(base + DownStage::ASZ + lane * 128, dx, kAl16);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        simd<int, 64> a = stage.select<64, 1>(64 * j);
+        slm_block_store<int, 64>(base + lane * 1024 + j * 256, a, kAl16);
+        auto dot = dpas_s8(simd<uint32_t, 128>(0x01010101u), a);
+        simd<float, 8> sums = dot.select<8, 16>(0);
+        sums *= dx.select<8, 1>(j * 8);
+        slm_block_store<float, 8>(base + DownStage::ASZ + DownStage::DSZ + lane * 128 + j * 32, sums, kAl16);
+    }
+}
+
+static void q4k_down(sycl::queue& q, const DevProjWs& ws, const uint8_t* const* w, const int32_t* offsets,
+                     size_t off, float* out, int groups) {
+    constexpr int N = 2048, K = 512, pitch = K / 256 * blk_bytes<T_Q4K>();
+    const auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<2>{{size_t(groups), N / 16}, {1, 8}}, props,
+        [w, offsets, off, out, tiles = ws.tile0, first = ws.rb0, index = ws.rb_exp, count = ws.nrb,
+         h = ws.hq, dh = ws.dh](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+            slm_init<DownStage::TOTAL>();
+            const int block = it.get_group(0), lane = it.get_local_id(1), col = it.get_global_id(1) * 16;
+            if (block >= count[0]) return;
+            const int e = index[block], start = offsets[e], rows = offsets[e + 1] - start;
+            const int tile = (block - first[e]) * 8, left = (rows + 7) / 8 - tile, valid = left < 8 ? left : 8;
+            const int at = tiles[e] + tile;
+            const auto* weights = w[e] + off;
+            simd<uint32_t, 16> ro = (simd<uint32_t, 16>(0, 1) + uint32_t(col)) * uint32_t(pitch);
+            simd<float, 1024> acc = 0.f;
+            simd<float, 16> d, dmin, scale, minimum, unused;
+            simd<uint32_t, 16> w0, w1, w2;
+            simd<uint32_t, 128> hi, pair, fr, aux;
+            if (lane < valid) stage_q4k(h, dh, at + lane, 0, lane);
+            barrier();
+            for (int step = 0; step < 4; ++step) {
+                if (lane < valid && step < 3) stage_q4k(h, dh, at + lane, step + 1, lane);
+                if (!(step & 1)) load_kq_sb<T_Q4K>(weights, ro, N * pitch - 4, step / 2, d, dmin, w0, w1, w2, hi);
+                // Consecutive K blocks use the low and high nibbles of the same bytes.
+#pragma unroll 2
+                for (int j = 0; j < 4; ++j) {
+                    decode_kq_ib<T_Q4K>(weights, ro, N * pitch - 4, step / 2, (step & 1) * 4 + j,
+                                        d, dmin, w0, w1, w2, hi, pair, fr, aux, scale, unused, minimum);
+                    const int base = (step & 1) * DownStage::STAGE;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        if (i >= valid) continue;
+                        const auto x = slm_block_load<int, 64>(base + i * 1024 + j * 256, kAl16);
+                        const int p = base + DownStage::ASZ + i * 128 + j * 32;
+                        const auto dx = slm_block_load<float, 8>(p, kAl16);
+                        const auto sums = slm_block_load<float, 8>(p + DownStage::DSZ, kAl16);
+                        simd<float, 128> dots = dpas_s8_f32(fr, x);
+#pragma unroll
+                        for (int r = 0; r < 8; ++r)
+                            acc.select<16, 1>(i * 128 + r * 16) +=
+                                dots.select<16, 1>(r * 16) * (scale * float(dx[r])) - minimum * float(sums[r]);
+                    }
+                }
+                barrier();
+            }
+            // The output surface ends at the expert's last row, including partial tiles.
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (i < valid)
+                    store_2d<float, 16, 8>(out + size_t(start) * N, N * 4 - 1, rows - 1, N * 4 - 1, col,
+                                           (tile + i) * 8, simd<float, 128>(acc.select<128, 1>(i * 128)));
+        });
+}
+#endif
+
 static bool ensure_dev_ws(sycl::queue& q, int n_experts, int n_tokens, int max_tiles, int max_rb,
                           int K, int n_ff, DevProjWs& out) {
     static std::mutex mu;
@@ -1930,6 +2023,16 @@ bool device_project_all(int gu_type, int d_type,
 
     // 6. Single-launch Down across ALL experts using proven 0-spill launch_dn_wg
     {
+#ifdef STRATA_XMX_SG16
+        if (d_type == T_Q4K && n_embd == 2048 && n_ff == 512 && n_experts == 256 && mt == 8 &&
+            n_entries == int64_t(n_tokens) * 8 && dm_f32 && !(reinterpret_cast<uintptr_t>(dm_f32) & 63) &&
+            wg_for() && !dbg_flags() && q.is_in_order() && qwen4_bmg::prompt_xmx() && qwen4_bmg::supported(q.get_device())) {
+            static std::once_flag log;
+            std::call_once(log, [] { std::fputs("strata prefill: Q4_K tiled INT8 down active\n", stderr); });
+            q4k_down(q, ws, weights_dev, offsets_dev, down_off, dm_f32, max_rb);
+            return true;
+        }
+#endif
         GArgs a{};
         a.sec_off = static_cast<uint32_t>(down_off);
         a.Xq = ws.hq;
