@@ -98,30 +98,72 @@ def set_flag(flag, value=None):
     return out
 
 if is_nc:
-    if not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
+    import glob
+    import os
+    explicit_nc = os.environ.get("STRATA_NEMOCHONK_EXE")
+    if explicit_nc and pathlib.Path(explicit_nc).exists():
+        cfg["exe"] = explicit_nc
+    elif pathlib.Path(nc_exe).exists():
         cfg["exe"] = nc_exe
+    elif not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
+        cfg["exe"] = nc_exe
+
+    free_mib = None
+    for tot_p in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")):
+        used_p = pathlib.Path(tot_p).parent / "mem_info_vram_used"
+        if used_p.is_file():
+            try:
+                tot = int(pathlib.Path(tot_p).read_text().strip())
+                used = int(used_p.read_text().strip())
+                if tot > 0:
+                    free_mib = (tot - used) // (1024 * 1024)
+                    break
+            except OSError:
+                pass
+    hl_env = os.environ.get("STRATA_HEADLESS", "").strip().lower()
+    if hl_env in ("1", "true", "yes", "on"):
+        is_headless = True
+    elif hl_env in ("0", "false", "no", "off"):
+        is_headless = False
+    else:
+        has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        is_headless = (not has_gui) and (free_mib is None or free_mib >= 5750)
+
     cfg.setdefault("model_name", "mistral-5-nano")
     cfg.setdefault("context", 262144)
     cfg.setdefault("max_tokens", 64000)
-    args = set_flag("--ctx", str(cfg.get("context", 262144)))
-    args = set_flag("--kv", "q8_0")
-    if "--tmax" not in args:
-        args = set_flag("--tmax", "512")
-    if "--vram-reserve-mib" not in args:
-        args = set_flag("--vram-reserve-mib", "192")
+    args = set_flag("--ctx", str(os.environ.get("STRATA_M5_CTX", cfg.get("context", 262144))))
+    args = set_flag("--kv", os.environ.get("STRATA_M5_KV", "q8_0"))
+    args = set_flag("--tmax", os.environ.get("STRATA_M5_TMAX", "512"))
+    default_vram_res = "128" if is_headless else "192"
+    args = set_flag("--vram-reserve-mib", os.environ.get("STRATA_M5_VRAM_RESERVE", default_vram_res))
+
     env = dict(cfg.get("env", {}))
-    env.setdefault("NCX_CPU_ISA", "avx2")
-    env.setdefault("NCX_CPU_PIN", "1")
-    env.setdefault("NCX_CPU_REST", "1")
-    env.setdefault("NCX_EARLY", "1")
-    env.setdefault("NCX_ELASTIC_KV", "1")
-    env.setdefault("NCX_KV_MARGIN_MIB", "128")
-    env.setdefault("NCX_RAM_KEEP_GIB", "1.5")
-    env.setdefault("NCX_PP_CHUNK", "2048")
-    env.setdefault("NCX_PP_DEFER", "1")
-    env.setdefault("NCX_PP_STAGE", "32,128")
-    env.setdefault("NCX_HIP_RDNA1_FP16", "1")
-    env.setdefault("NCX_C2_ASSIST_R", "0.50")
+    nc_defaults = {
+        "NCX_CPU_ISA": "avx2",
+        "NCX_CPU_PIN": "1",
+        "NCX_CPU_REST": "1",
+        "NCX_EARLY": "1",
+        "NCX_ELASTIC_KV": "1",
+        "NCX_KV_MARGIN_MIB": "96" if is_headless else "128",
+        "NCX_RAM_KEEP_GIB": "1.0" if is_headless else "1.5",
+        "NCX_SCRATCH_MAX": "16",
+        "NCX_PP_CHUNK": "2048",
+        "NCX_PP_DEFER": "1",
+        "NCX_PP_STAGE": "32,128",
+        "NCX_PP_LM_MAX": "32768",
+        "NCX_PP_FRAC": "0.92",
+        "NCX_PP_LM_FRAC": "0.92",
+        "NCX_SPEC_SAMPLED": "1",
+        "NCX_HIP_RDNA1_FP16": "1",
+        "NCX_C2_ASSIST_R": "0.50",
+    }
+    # Apply updated RX 5600 XT defaults; explicit shell NCX_* overrides always win.
+    for k, v in nc_defaults.items():
+        env[k] = os.environ.get(k, v)
+    for k, v in os.environ.items():
+        if k.startswith("NCX_"):
+            env[k] = v
     cfg["env"] = env
     engine_mode = "strata"
 else:
@@ -135,13 +177,35 @@ else:
     elif not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
         cfg["exe"] = strata_exe
 
+    free_mib = None
+    for tot_p in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")):
+        used_p = pathlib.Path(tot_p).parent / "mem_info_vram_used"
+        if used_p.is_file():
+            try:
+                tot = int(pathlib.Path(tot_p).read_text().strip())
+                used = int(used_p.read_text().strip())
+                if tot > 0:
+                    free_mib = (tot - used) // (1024 * 1024)
+                    break
+            except OSError:
+                pass
+    hl_env = os.environ.get("STRATA_HEADLESS", "").strip().lower()
+    if hl_env in ("1", "true", "yes", "on"):
+        is_headless = True
+    elif hl_env in ("0", "false", "no", "off"):
+        is_headless = False
+    else:
+        has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        is_headless = (not has_gui) and (free_mib is None or free_mib >= 5750)
+
     # Measured RX 5600 XT 6 GB optimal KV defaults:
     # --kv int8 --kv-resident 4096 beats k8v4/8192 on prefill (+45-50%, 318 vs 212 tok/s),
     # decode (39.5 vs 38.0 tok/s), expert cache slots (1557 vs 1516-1539), and KL (0.0070 vs 0.0101).
     qwen_ctx = os.environ.get("STRATA_QWEN_MAX_CTX", "262144")
     qwen_kv = os.environ.get("STRATA_QWEN_KV", "int8")
     qwen_kv_res = os.environ.get("STRATA_QWEN_KV_RESIDENT", "4096")
-    qwen_vram_res = os.environ.get("STRATA_QWEN_VRAM_RESERVE", "192")
+    default_vram_res = "128" if is_headless else "192"
+    qwen_vram_res = os.environ.get("STRATA_QWEN_VRAM_RESERVE", default_vram_res)
     args = set_flag("--max-context", qwen_ctx)
     args = set_flag("--kv", qwen_kv)
     args = set_flag("--kv-resident", qwen_kv_res)
@@ -197,27 +261,14 @@ else:
             args = set_flag("--mtp-q4", os.environ.get("STRATA_QWEN_MTP_Q4", "all"))
 
     # Prefill chunk: 4096 in headless (~6 GiB free VRAM), auto-step to 2048 if MTP is active on a
-    # desktop session (< 5500 MiB free VRAM) so 4K+ prompts never OOM on 6 GB RX 5600 XT.
+    # desktop session (< 5750 MiB free VRAM) so 4K+ prompts never OOM on 6 GB RX 5600 XT.
     qwen_prefill = os.environ.get("STRATA_QWEN_PREFILL", "").strip()
     if qwen_prefill:
         args = set_flag("--prefill", qwen_prefill)
-    elif "--mtp" in args:
-        free_mib = None
-        for tot_p in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")):
-            used_p = pathlib.Path(tot_p).parent / "mem_info_vram_used"
-            if used_p.is_file():
-                try:
-                    tot = int(pathlib.Path(tot_p).read_text().strip())
-                    used = int(used_p.read_text().strip())
-                    if tot > 0:
-                        free_mib = (tot - used) // (1024 * 1024)
-                        break
-                except OSError:
-                    pass
-        if free_mib is not None and free_mib < 5750:
-            args = set_flag("--prefill", "2048")
-        else:
-            args = set_flag("--prefill", "4096")
+    elif "--mtp" in args and not is_headless:
+        args = set_flag("--prefill", "2048")
+    else:
+        args = set_flag("--prefill", "4096")
 
     # Vision is OFF by default on 6 GB RX 5600 XT to free VRAM/RAM for expert cache slots.
     # Set STRATA_QWEN_VISION=1 to re-enable vision.
@@ -279,6 +330,8 @@ else:
         if k.startswith("STRATA_") and k not in (
             "STRATA_API_KEY", "STRATA_HOST", "STRATA_PORT", "STRATA_CONFIG",
             "STRATA_DIR", "STRATA_TERM_DIR", "STRATA_VENV", "STRATA_EXE",
+            "STRATA_NEMOCHONK_EXE", "STRATA_HEADLESS", "STRATA_DRY_RUN",
+            "STRATA_M5_CTX", "STRATA_M5_KV", "STRATA_M5_TMAX", "STRATA_M5_VRAM_RESERVE",
             "STRATA_QWEN_MAX_CTX", "STRATA_QWEN_KV", "STRATA_QWEN_KV_RESIDENT",
             "STRATA_QWEN_VRAM_RESERVE", "STRATA_QWEN_VISION", "STRATA_QWEN_MTP",
             "STRATA_QWEN_SPEC", "STRATA_QWEN_SPEC_MIN_P", "STRATA_QWEN_MTP_Q4",
@@ -293,6 +346,11 @@ pathlib.Path(dst).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 print(engine_mode)
 PYEOF
 )"
+
+if [[ "${STRATA_DRY_RUN:-0}" == "1" ]]; then
+    cat "$RUNTIME_CFG"
+    exit 0
+fi
 
 cd "$TERM_DIR"
 exec python3 -m serve.server \
