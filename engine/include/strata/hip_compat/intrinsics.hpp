@@ -111,6 +111,36 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+#if defined(__HIP_DEVICE_COMPILE__) && ( \
+    defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (sizeof(T) == 4) {
+        if (__builtin_constant_p(lane_mask) && __builtin_constant_p(width)) {
+            int bits;
+            __builtin_memcpy(&bits, &value, 4);
+            int res;
+            if (lane_mask == 1 && width >= 2) {
+                res = __builtin_amdgcn_update_dpp(0, bits, 0x161, 0xf, 0xf, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            } else if (lane_mask == 2 && width >= 4) {
+                res = __builtin_amdgcn_update_dpp(0, bits, 0x162, 0xf, 0xf, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            } else if (lane_mask == 4 && width >= 8) {
+                res = __builtin_amdgcn_update_dpp(0, bits, 0x164, 0xf, 0xf, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            } else if (lane_mask == 8 && width >= 16) {
+                res = __builtin_amdgcn_update_dpp(0, bits, 0x168, 0xf, 0xf, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            } else if (lane_mask == 16 && width == 32) {
+                res = __builtin_amdgcn_permlanex16(0, bits, 0x76543210, 0xfedcba98, false, false);
+                T out; __builtin_memcpy(&out, &res, 4); return out;
+            }
+        }
+    }
+#endif
     return __shfl_xor(value, lane_mask, width);
 }
 

@@ -92,7 +92,8 @@ __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { retur
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
     ((defined(STRATA_HIP_WAVE32_KERNELS) && STRATA_HIP_WAVE32_KERNELS) || \
      (!(defined(STRATA_HIP_WAVE32_GFX103_OFF) && STRATA_HIP_WAVE32_GFX103_OFF) && \
-      (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))))
+      (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+       defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))))
 #define STRATA_IQ_W32 1
 #else
 #define STRATA_IQ_W32 0

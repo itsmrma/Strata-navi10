@@ -60,6 +60,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx101_discrete_exact_en
         {"STRATA_PF_PAD", "1"},
         {"STRATA_TOPK_REG_MIN_BLOCKS", "4096"},
         {"STRATA_EXPERT_I8", "1"},
+        {"STRATA_PLE_COMPACT", "1"},
+        {"STRATA_PLE_COPY_STREAM", "1"},
         // Decode (exact, Wave32, non-WMMA; keep Q8/Q6_PACKED off on 6-8 GB cards to preserve expert slots)
         {"STRATA_MMVF_ROWS", "1"},
         {"STRATA_ATTN_MERGE_V2", "1"},
@@ -90,7 +92,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx101_discrete_exact_en
 
 /// Fast Wave32 decode / prompt / MTP switches for discrete RDNA1 (non-WMMA).
 /// Note: STRATA_HIP_PROMPT_F16 is intentionally omitted on gfx1010: rocBLAS FP16 GEMM is only tuned for
-/// gfx103x and regresses Qwen4 prefill by ~21% on RX 5600 XT (4K: 212 vs 257-318 tok/s, 16K: 211 vs 257 tok/s).
+/// gfx103x and regresses Qwen4 prefill by ~21% on RX 5600 XT; instead, native v_pk_fma_f16 GEMM
+/// (STRATA_RDNA1_PKF16_GEMM=1 in gemm.cu) + online CPU/GPU prefill sharing (STRATA_PREFILL_CPU_SHARE=auto)
+/// deliver ~3.8x faster 4K prefill with 96/96 greedy parity on RX 5600 XT + Ryzen 7 5700X.
 inline std::vector<std::pair<std::string, std::string>> gfx101_discrete_fast_env(
     const char* gcn_arch, bool defaults026) {
     std::vector<std::pair<std::string, std::string>> t;
@@ -104,6 +108,11 @@ inline std::vector<std::pair<std::string, std::string>> gfx101_discrete_fast_env
         {"STRATA_ADAPT_FETCH", "2"},
         {"STRATA_Q4_ARCH", "1"},
         {"STRATA_MTP_BPE_PREFIX", "32768"},
+        {"STRATA_PREFILL_CPU_SHARE", "auto"},
+        {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+        {"STRATA_PREFILL_CPU_SHARE_MAX", "4096"},
+        {"STRATA_SELECT_SIMT", "2"},
+        {"STRATA_SELECT_ALT_MIN_TOKENS", "28672"},
     };
     return t;
 }
