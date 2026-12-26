@@ -9,6 +9,7 @@
 #define NCX_HIP_DPP 1
 #endif
 #if NCX_HIP_DPP && defined(STRATA_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && ( \
+    defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
     defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || \

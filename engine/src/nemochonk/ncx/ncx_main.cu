@@ -1527,9 +1527,31 @@ struct Engine {
         return nullptr;
     }
     void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
+#if defined(STRATA_USE_HIP)
+        static const int r1_pkf16_gemm = [] {
+            const char* v = std::getenv("NCX_RDNA1_PKF16_GEMM");
+            return v ? std::atoi(v) : 1;
+        }();
+        if (r1_pkf16_gemm && arch.cls == ncx::ArchClass::RDNA1 && M > 8 && (K & 7) == 0 &&
+            ((((uintptr_t)x | (uintptr_t)w) & 15u) == 0u)) {
+            ncx::launch_gemm_bf16_r1_bf16(w, x, M, N, K, N, 0, y, st);
+            return;
+        }
+#endif
         nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
     }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
+#if defined(STRATA_USE_HIP)
+        static const int r1_pkf16_gemm = [] {
+            const char* v = std::getenv("NCX_RDNA1_PKF16_GEMM");
+            return v ? std::atoi(v) : 1;
+        }();
+        if (r1_pkf16_gemm && arch.cls == ncx::ArchClass::RDNA1 && M > 8 && (K & 7) == 0 &&
+            ((((uintptr_t)x | (uintptr_t)w) & 15u) == 0u)) {
+            ncx::launch_gemm_bf16_r1_f32(w, x, M, N, K, N, 0, y, st);
+            return;
+        }
+#endif
         nc_bf16_linear_f32(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, false));
     }
     void bf16_linear(const bf16* x, const QLin& w, bf16* y, int M, int N, int K) {  // a small projection (up_small)
@@ -1751,6 +1773,26 @@ struct Engine {
                 }
             }
             if (d_lm_scratch && d_lm_tmp) {
+#if defined(STRATA_USE_HIP)
+                static const int r1_pkf16_gemm = [] {
+                    const char* v = std::getenv("NCX_RDNA1_PKF16_GEMM");
+                    return v ? std::atoi(v) : 1;
+                }();
+                __half* a16 = xs.a ? reinterpret_cast<__half*>(xs.a) : d_a16;
+                if (r1_pkf16_gemm && f16tc && arch.cls == ncx::ArchClass::RDNA1 && a16 && M <= Tcap && w.K <= 12288 && (w.K & 7) == 0) {
+                    __half* w16 = reinterpret_cast<__half*>(d_lm_scratch);
+                    ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+                    for (int n0 = 0; n0 < w.N; n0 += NCH) {
+                        const int nn = std::min(NCH, w.N - n0);
+                        if (w.lay == ncx::c2::L_Q6_K)
+                            ncx::c2::launch_layout_decode_h(w.raw + (size_t)n0 * ncx::c2::layout_bytes(w.lay, 1, w.K), nn, w.K, w16, st);
+                        else
+                            ncx::launch_decode_iq_h(w.code, w.raw + (size_t)n0 * (size_t)ncx::matrix_bytes(w.code, 1, (uint64_t)w.K), nn, w.K, w16, st);
+                        ncx::launch_gemm_f16_r1_f32(w16, a16, M, nn, w.K, w.N, n0, y, st);
+                    }
+                    return;
+                }
+#endif
                 for (int n0 = 0; n0 < w.N; n0 += NCH) {
                     const int nn = std::min(NCH, w.N - n0);
                     decode_rows(w, n0, nn, d_lm_scratch);
@@ -4642,7 +4684,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         d_streams = d_lm_streams + (size_t)off * R * H;
         if (l.mixer) read_wide(c, {{l.sc_read, l.sc_norm, d_shortcut}, {l.a_read, l.attn_norm, d_normed}});
         else read_wide(c, {{l.sc_read, l.sc_norm, d_shortcut}});
-        nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
+        bf16_linear(d_shortcut, l.gate, d_router, Tc, NEXP, H);
         nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
         bf16_linear(d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H);
         if (l.mixer) mixer(li, c);

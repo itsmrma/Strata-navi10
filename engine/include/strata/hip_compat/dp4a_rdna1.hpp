@@ -22,7 +22,9 @@ __device__ __forceinline__ int dp4a_rdna1(int a, int b, int c) {
     int p3 = (int)(int8_t)(ua >> 24) * (int)(int8_t)(ub >> 24);
     // An empty asm on each product keeps the back end from fusing the four products into a dot instruction (gfx1012 would
     // otherwise get one): the byte multiplies stay SDWA multiplies and the sum stays three-input adds.
-#if defined(__HIP_DEVICE_COMPILE__)
+    // gfx1010 has no dot4 instruction in hardware, so omitting the barriers there frees instruction scheduling across
+    // loads and v_add3_u32 while still emitting v_mul_i32_i24_sdwa + v_add3_u32.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1012__)
     asm("" : "+v"(p0));
     asm("" : "+v"(p1));
     asm("" : "+v"(p2));

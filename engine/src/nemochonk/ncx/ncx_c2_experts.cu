@@ -31,9 +31,9 @@ constexpr int COLS1 = 768, COLS2 = 4096, PAIRS_MAX = XW_ROWS * XW_TOPK, A_STRIDE
 #if defined(STRATA_USE_HIP)
 __device__ __forceinline__ uint2 ldw8(const uint8_t* p) { return __ldg(reinterpret_cast<const uint2*>(p)); }
 __device__ __forceinline__ uint32_t ldw4(const uint8_t* p) {
-    // p can be 2-byte aligned in superblocks (e.g. IQ2_XXS/IQ2_XS/IQ3_XXS): assemble safely from 2x16-bit loads
-    const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
-    return static_cast<uint32_t>(__ldg(h)) | (static_cast<uint32_t>(__ldg(h + 1)) << 16);
+    // All AMD GCN/RDNA targets support unaligned 32-bit global_load_dword in hardware without traps.
+    using u32_a2_t = uint32_t __attribute__((aligned(2), may_alias));
+    return *reinterpret_cast<const u32_a2_t*>(p);
 }
 __device__ __forceinline__ uint32_t ldw2(const uint8_t* p) { return static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(p))); }
 __device__ __forceinline__ uint32_t ldw1(const uint8_t* p) { return static_cast<uint32_t>(__ldg(p)); }

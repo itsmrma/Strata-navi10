@@ -1613,15 +1613,26 @@ __global__ void __launch_bounds__((BM / 4) * 16, 2) k_gemm_pkf16_r1(
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__))
     constexpr int BN = 64;
     constexpr int NTH = (BM / 4) * 16;   // 64 (BM=16), 128 (BM=32), 256 (BM=64)
-    constexpr int SA_STRIDE = BM + 4;    // odd multiple of 4 -> conflict-free 128-bit LDS reads
-    constexpr int SW_STRIDE = BN + 4;    // 68
+    constexpr int SA_STRIDE = (BM < 32) ? 32 : BM;  // power-of-2 >= 32 -> 0-conflict XOR LDS swizzle
+    constexpr int SW_STRIDE = 64;
     constexpr int W_ITERS = (BN * 4) / NTH;  // 4 (BM=16), 2 (BM=32), 1 (BM=64)
 
     const int tid = (int) threadIdx.x;
     const int tm = tid >> 4;             // 0 .. BM/4 - 1
     const int tn = tid & 15;             // 0 .. 15
-    const int m0 = (int) blockIdx.y * BM;
-    const int n0 = (int) blockIdx.x * BN;
+
+    // L2 M-strip tile swizzle (kGrpM=8 keeps A-strip hot in 3 MB L2 across N-tiles)
+    constexpr int kGrpM = 8;
+    const int n_grid = (int) gridDim.x;
+    const int m_grid = (int) gridDim.y;
+    const int lin = (int) blockIdx.y * n_grid + (int) blockIdx.x;
+    const int grp_sz = kGrpM * n_grid;
+    const int grp_id = lin / grp_sz;
+    const int first_m = grp_id * kGrpM;
+    const int m_in_grp = min(m_grid - first_m, kGrpM);
+    const int in_grp = lin - grp_id * grp_sz;
+    const int m0 = (first_m + (in_grp % m_in_grp)) * BM;
+    const int n0 = (in_grp / m_in_grp) * BN;
 
     alignas(16) __shared__ uint32_t sa[2][16][SA_STRIDE];
     alignas(16) __shared__ uint32_t sw[2][16][SW_STRIDE];
@@ -1629,6 +1640,7 @@ __global__ void __launch_bounds__((BM / 4) * 16, 2) k_gemm_pkf16_r1(
     const int lr_a = tid >> 2;           // 0 .. BM-1
     const int lc = (tid & 3) * 8;        // 0, 8, 16, 24
     const int kp0 = (tid & 3) * 4;       // 0, 4, 8, 12
+    const int wswiz = (kp0 & 12) << 1;   // 0, 8, 16, 24 -> 32 distinct LDS banks per wave on ds_write_b32 & 16B-aligned ds_read_b128
     const int gm = m0 + lr_a;
 
     auto load_a = [&](int k0) -> uint4 {
@@ -1654,19 +1666,20 @@ __global__ void __launch_bounds__((BM / 4) * 16, 2) k_gemm_pkf16_r1(
         }
     };
     auto store_a = [&](uint4 v, uint32_t (&s)[16][SA_STRIDE]) {
-        s[kp0 + 0][lr_a] = v.x;
-        s[kp0 + 1][lr_a] = v.y;
-        s[kp0 + 2][lr_a] = v.z;
-        s[kp0 + 3][lr_a] = v.w;
+        const int col = lr_a ^ wswiz;
+        s[kp0 + 0][col] = v.x;
+        s[kp0 + 1][col] = v.y;
+        s[kp0 + 2][col] = v.z;
+        s[kp0 + 3][col] = v.w;
     };
     auto store_w = [&](const uint4 (&vw)[W_ITERS], uint32_t (&s)[16][SW_STRIDE]) {
         #pragma unroll
         for (int p = 0; p < W_ITERS; ++p) {
-            const int lr_w = lr_a + p * BM;
-            s[kp0 + 0][lr_w] = vw[p].x;
-            s[kp0 + 1][lr_w] = vw[p].y;
-            s[kp0 + 2][lr_w] = vw[p].z;
-            s[kp0 + 3][lr_w] = vw[p].w;
+            const int col = (lr_a + p * BM) ^ wswiz;
+            s[kp0 + 0][col] = vw[p].x;
+            s[kp0 + 1][col] = vw[p].y;
+            s[kp0 + 2][col] = vw[p].z;
+            s[kp0 + 3][col] = vw[p].w;
         }
     };
 
@@ -1692,39 +1705,32 @@ __global__ void __launch_bounds__((BM / 4) * 16, 2) k_gemm_pkf16_r1(
                 va_nxt = load_a(k0 + 32);
                 load_w(k0 + 32, vw_nxt);
             }
+            __half2 hacc[4][4];
             #pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                __half2 hacc[4][4];
-                const int kb = sub * 8;
-                {
-                    const uint4 a4 = *reinterpret_cast<const uint4*>(&sa[buf][kb][tm * 4]);
-                    const uint4 b4 = *reinterpret_cast<const uint4*>(&sw[buf][kb][tn * 4]);
-                    __half2 va[4], vb[4];
-                    __builtin_memcpy(va, &a4, 16);
-                    __builtin_memcpy(vb, &b4, 16);
+            for (int ks = 0; ks < 16; ++ks) {
+                const int rswiz = (ks & 12) << 1;
+                const uint4 a4 = *reinterpret_cast<const uint4*>(&sa[buf][ks][(tm * 4) ^ rswiz]);
+                const uint4 b4 = *reinterpret_cast<const uint4*>(&sw[buf][ks][(tn * 4) ^ rswiz]);
+                __half2 va[4], vb[4];
+                __builtin_memcpy(va, &a4, 16);
+                __builtin_memcpy(vb, &b4, 16);
+                if (ks == 0) {
                     #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) hacc[i][j] = __hmul2(va[i], vb[j]);
-                }
-                #pragma unroll
-                for (int ks = 1; ks < 8; ++ks) {
-                    const uint4 a4 = *reinterpret_cast<const uint4*>(&sa[buf][kb + ks][tm * 4]);
-                    const uint4 b4 = *reinterpret_cast<const uint4*>(&sw[buf][kb + ks][tn * 4]);
-                    __half2 va[4], vb[4];
-                    __builtin_memcpy(va, &a4, 16);
-                    __builtin_memcpy(vb, &b4, 16);
+                } else {
                     #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) hacc[i][j] = __hfma2(va[i], vb[j], hacc[i][j]);
                 }
-                #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        acc[i][j] += __low2float(hacc[i][j]) + __high2float(hacc[i][j]);
             }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    acc[i][j] += __low2float(hacc[i][j]) + __high2float(hacc[i][j]);
             if (has_nxt) {
                 store_a(va_nxt, sa[buf ^ 1]);
                 store_w(vw_nxt, sw[buf ^ 1]);
@@ -1751,8 +1757,9 @@ __global__ void __launch_bounds__((BM / 4) * 16, 2) k_gemm_pkf16_r1(
 #endif
 }
 
-// High-throughput 128x64x32 (8x4/thread, 256 threads, SUB=16 fold) RDNA1 v_pk_fma_f16 GEMM (~7.75 TF vs ~1.93 TF rocBLAS = 4.0x)
-template <bool IS_BF16>
+// High-throughput 128x64x32 (8x4/thread, 256 threads) RDNA1 v_pk_fma_f16 GEMM (~7.75+ TF vs ~1.93 TF rocBLAS)
+// SUB32=false folds every 16 half2 pairs (32 FP16 elems); SUB32=true folds every 32 half2 pairs (64 elems, opt-in A/B).
+template <bool IS_BF16, bool SUB32 = false>
 __global__ void __launch_bounds__(256, 2) k_gemm_pkf16_r1_128x64(
     const uint16_t* __restrict__ X, int64_t ldx,
     const uint16_t* __restrict__ W,
@@ -1762,15 +1769,28 @@ __global__ void __launch_bounds__(256, 2) k_gemm_pkf16_r1_128x64(
     const int tid = (int) threadIdx.x;
     const int tm = tid >> 4;             // 0..15
     const int tn = tid & 15;             // 0..15
-    const int m0 = (int) blockIdx.y * 128;
-    const int n0 = (int) blockIdx.x * 64;
 
-    alignas(16) __shared__ uint32_t sa[2][16][132];
-    alignas(16) __shared__ uint32_t sw[2][16][68];
+    // L2 M-strip tile swizzle (kGrpM=4 -> 512 rows of A stay resident in 3 MB L2 on RX 5600 XT)
+    constexpr int kGrpM = 4;
+    const int n_grid = (int) gridDim.x;
+    const int m_grid = (int) gridDim.y;
+    const int lin = (int) blockIdx.y * n_grid + (int) blockIdx.x;
+    const int grp_sz = kGrpM * n_grid;
+    const int grp_id = lin / grp_sz;
+    const int first_m = grp_id * kGrpM;
+    const int m_in_grp = min(m_grid - first_m, kGrpM);
+    const int in_grp = lin - grp_id * grp_sz;
+    const int m0 = (first_m + (in_grp % m_in_grp)) * 128;
+    const int n0 = (in_grp / m_in_grp) * 64;
+
+    alignas(16) __shared__ uint32_t sa[2][16][128];
+    alignas(16) __shared__ uint32_t sw[2][16][64];
 
     const int lr = tid >> 2;             // 0..63
     const int lc = (tid & 3) * 8;        // 0, 8, 16, 24
     const int kp0 = (tid & 3) * 4;       // 0, 4, 8, 12
+    const int wswiz = (kp0 & 12) << 1;   // 0, 8, 16, 24 -> 0 bank conflicts on both ds_write_b32 and ds_read_b128
+    const int lr_sw = lr ^ wswiz;
     const int gn = n0 + lr;
 
     auto load_a = [&](int k0, int p) -> uint4 {
@@ -1790,12 +1810,12 @@ __global__ void __launch_bounds__(256, 2) k_gemm_pkf16_r1_128x64(
         }
         return make_uint4(0u, 0u, 0u, 0u);
     };
-    auto store_a = [&](uint4 v0, uint4 v1, uint32_t (&s)[16][132]) {
-        s[kp0 + 0][lr] = v0.x;      s[kp0 + 1][lr] = v0.y;      s[kp0 + 2][lr] = v0.z;      s[kp0 + 3][lr] = v0.w;
-        s[kp0 + 0][lr + 64] = v1.x; s[kp0 + 1][lr + 64] = v1.y; s[kp0 + 2][lr + 64] = v1.z; s[kp0 + 3][lr + 64] = v1.w;
+    auto store_a = [&](uint4 v0, uint4 v1, uint32_t (&s)[16][128]) {
+        s[kp0 + 0][lr_sw] = v0.x;      s[kp0 + 1][lr_sw] = v0.y;      s[kp0 + 2][lr_sw] = v0.z;      s[kp0 + 3][lr_sw] = v0.w;
+        s[kp0 + 0][64 + lr_sw] = v1.x; s[kp0 + 1][64 + lr_sw] = v1.y; s[kp0 + 2][64 + lr_sw] = v1.z; s[kp0 + 3][64 + lr_sw] = v1.w;
     };
-    auto store_w = [&](uint4 v, uint32_t (&s)[16][68]) {
-        s[kp0 + 0][lr] = v.x; s[kp0 + 1][lr] = v.y; s[kp0 + 2][lr] = v.z; s[kp0 + 3][lr] = v.w;
+    auto store_w = [&](uint4 v, uint32_t (&s)[16][64]) {
+        s[kp0 + 0][lr_sw] = v.x; s[kp0 + 1][lr_sw] = v.y; s[kp0 + 2][lr_sw] = v.z; s[kp0 + 3][lr_sw] = v.w;
     };
 
     float acc[8][4];
@@ -1810,6 +1830,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm_pkf16_r1_128x64(
         store_w(vw, sw[0]);
         __syncthreads();
 
+        __half2 hacc[8][4];
         int buf = 0;
         #pragma unroll 1
         for (int k0 = 0; k0 < K; k0 += 32, buf ^= 1) {
@@ -1819,17 +1840,21 @@ __global__ void __launch_bounds__(256, 2) k_gemm_pkf16_r1_128x64(
                 va1 = load_a(k0 + 32, 1);
                 vw = load_w(k0 + 32);
             }
-            __half2 hacc[8][4];
+            const bool reset_hacc = !SUB32 || ((k0 & 32) == 0);
+            const bool fold_hacc  = !SUB32 || ((k0 & 32) != 0) || !has_nxt;
             #pragma unroll
             for (int ks = 0; ks < 16; ++ks) {
-                const uint4 a4_0 = *reinterpret_cast<const uint4*>(&sa[buf][ks][tm * 4]);
-                const uint4 a4_1 = *reinterpret_cast<const uint4*>(&sa[buf][ks][64 + tm * 4]);
-                const uint4 b4   = *reinterpret_cast<const uint4*>(&sw[buf][ks][tn * 4]);
+                const int rswiz = (ks & 12) << 1;
+                const int a_col = (tm * 4) ^ rswiz;
+                const int b_col = (tn * 4) ^ rswiz;
+                const uint4 a4_0 = *reinterpret_cast<const uint4*>(&sa[buf][ks][a_col]);
+                const uint4 a4_1 = *reinterpret_cast<const uint4*>(&sa[buf][ks][64 + a_col]);
+                const uint4 b4   = *reinterpret_cast<const uint4*>(&sw[buf][ks][b_col]);
                 __half2 va[8], vb[4];
                 __builtin_memcpy(&va[0], &a4_0, 16);
                 __builtin_memcpy(&va[4], &a4_1, 16);
                 __builtin_memcpy(vb, &b4, 16);
-                if (ks == 0) {
+                if (ks == 0 && reset_hacc) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i)
                         #pragma unroll
@@ -1841,11 +1866,13 @@ __global__ void __launch_bounds__(256, 2) k_gemm_pkf16_r1_128x64(
                         for (int j = 0; j < 4; ++j) hacc[i][j] = __hfma2(va[i], vb[j], hacc[i][j]);
                 }
             }
-            #pragma unroll
-            for (int i = 0; i < 8; ++i)
+            if (fold_hacc) {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    acc[i][j] += __low2float(hacc[i][j]) + __high2float(hacc[i][j]);
+                for (int i = 0; i < 8; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        acc[i][j] += __low2float(hacc[i][j]) + __high2float(hacc[i][j]);
+            }
             if (has_nxt) {
                 store_a(va0, va1, sa[buf ^ 1]);
                 store_w(vw, sw[buf ^ 1]);
@@ -1874,6 +1901,21 @@ __global__ void __launch_bounds__(256, 2) k_gemm_pkf16_r1_128x64(
 #endif
 }
 
+int device_cu_count() {
+    static std::atomic<int> cus[64] = {};   // 0 unknown, -1 not gfx101x, >0 physical CU count (2 * WGP count)
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return -1; }
+    int v = cus[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return -1; }
+        // On RDNA1 (gfx101x), hipDeviceProp_t.multiProcessorCount reports WGPs (e.g. 18 on RX 5600 XT = 36 CUs).
+        v = (std::strncmp(prop.gcnArchName, "gfx101", 6) == 0) ? std::max(1, prop.multiProcessorCount * 2) : -1;
+        cus[dev].store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
 bool enabled_on_device() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_RDNA1_PKF16_GEMM");
@@ -1881,17 +1923,7 @@ bool enabled_on_device() {
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (!env) return false;
-    static std::atomic<int> arch[64] = {};   // 0 unknown, 1 gfx101x, 2 other
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return false; }
-    int v = arch[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-        v = (std::strncmp(prop.gcnArchName, "gfx101", 6) == 0) ? 1 : 2;
-        arch[dev].store(v, std::memory_order_relaxed);
-    }
-    return v == 1;
+    return device_cu_count() > 0;
 }
 
 template <bool IS_BF16>
@@ -1907,19 +1939,39 @@ bool try_launch(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "prefill gemm: RDNA1 native v_pk_fma_f16 double-buffered LDS GEMM active (STRATA_RDNA1_PKF16_GEMM=0 disables)\n");
     }
+    static const bool use_sub32 = [] {
+        const char* v = std::getenv("STRATA_RDNA1_PKF16_SUB32");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    // CU-aware tile dispatch: target >= 2 WG/CU (72 blocks on 36-CU RX 5600 XT) before stepping up BM.
+    const int num_cus = device_cu_count();
+    const int target = 2 * num_cus;
+    const int64_t bn = (N + 63) / 64;
+    int bm;
+    if (T >= 96 && bn * ((T + 127) / 128) >= target) bm = 128;
+    else if (T > 32 && bn * ((T + 63) / 64) >= target) bm = 64;
+    else if (T > 16 && bn * ((T + 31) / 32) >= target) bm = 32;
+    else if (T > 32 && bn * ((T + 63) / 64) >= num_cus) bm = 64;
+    else if (T > 16 && bn * ((T + 31) / 32) >= num_cus) bm = 32;
+    else bm = 16;
+
     cudaStream_t st = (cudaStream_t) stream;
-    if (T <= 16) {
-        dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 15) / 16));
+    if (bm == 16) {
+        dim3 grid((unsigned) bn, (unsigned) ((T + 15) / 16));
         k_gemm_pkf16_r1<16, IS_BF16><<<grid, 64, 0, st>>>(X, x_stride, W, Y, ldy, (int) T, (int) N, (int) K, beta);
-    } else if (T <= 32) {
-        dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 31) / 32));
+    } else if (bm == 32) {
+        dim3 grid((unsigned) bn, (unsigned) ((T + 31) / 32));
         k_gemm_pkf16_r1<32, IS_BF16><<<grid, 128, 0, st>>>(X, x_stride, W, Y, ldy, (int) T, (int) N, (int) K, beta);
-    } else if (T < 96) {
-        dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
+    } else if (bm == 64) {
+        dim3 grid((unsigned) bn, (unsigned) ((T + 63) / 64));
         k_gemm_pkf16_r1<64, IS_BF16><<<grid, 256, 0, st>>>(X, x_stride, W, Y, ldy, (int) T, (int) N, (int) K, beta);
     } else {
-        dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 127) / 128));
-        k_gemm_pkf16_r1_128x64<IS_BF16><<<grid, 256, 0, st>>>(X, x_stride, W, Y, ldy, (int) T, (int) N, (int) K, beta);
+        dim3 grid((unsigned) bn, (unsigned) ((T + 127) / 128));
+        if (use_sub32) {
+            k_gemm_pkf16_r1_128x64<IS_BF16, true><<<grid, 256, 0, st>>>(X, x_stride, W, Y, ldy, (int) T, (int) N, (int) K, beta);
+        } else {
+            k_gemm_pkf16_r1_128x64<IS_BF16, false><<<grid, 256, 0, st>>>(X, x_stride, W, Y, ldy, (int) T, (int) N, (int) K, beta);
+        }
     }
     return true;
 }

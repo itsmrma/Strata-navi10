@@ -225,7 +225,14 @@ struct IQ4X {
     }
 };
 
-__device__ __forceinline__ uint32_t ldw4_a2(const uint8_t* p) { return (uint32_t)ldw2(p) | ((uint32_t)ldw2(p + 2) << 16); }
+__device__ __forceinline__ uint32_t ldw4_a2(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    using u32_a2_t = uint32_t __attribute__((aligned(2), may_alias));
+    return *reinterpret_cast<const u32_a2_t*>(p);
+#else
+    return (uint32_t)ldw2(p) | ((uint32_t)ldw2(p + 2) << 16);
+#endif
+}
 // Q6_K in GGUF order (210 B, 2-byte aligned): a step is 2 blocks; the lane owns 4 weights in each of four groups of 32
 struct Q6KG {
     static constexpr int CH = 512;

@@ -98,6 +98,14 @@ __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
       __has_builtin(__builtin_amdgcn_sdot4)
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #elif (defined(__gfx1010__) || defined(__gfx1012__)) && !defined(STRATA_AMD_COMMUNITY_DOT_OFF)
+#if defined(__gfx1010__)
+    if (__builtin_constant_p(a) && a == 0x01010101) {
+        return static_cast<int>(__builtin_amdgcn_sad_u8(static_cast<uint32_t>(b) ^ 0x80808080u, 0u, static_cast<uint32_t>(c)) - 512u);
+    }
+    if (__builtin_constant_p(b) && b == 0x01010101) {
+        return static_cast<int>(__builtin_amdgcn_sad_u8(static_cast<uint32_t>(a) ^ 0x80808080u, 0u, static_cast<uint32_t>(c)) - 512u);
+    }
+#endif
     return strata::hip_compat::dp4a_rdna1(a, b, c);
 #else
     const uint32_t ua = static_cast<uint32_t>(a);
@@ -113,13 +121,12 @@ __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
 #endif
 }
 
-// Align-2 safe 32-bit load: on RDNA4 (gfx1200/1201) LLVM lowers __builtin_memcpy to a single
-// unaligned 32-bit flat/global load; on older targets two 16-bit loads avoid UB/misalignment traps.
+// Align-2 safe 32-bit load: all AMD GCN/RDNA targets support unaligned global_load_dword in hardware
+// without traps, halving VMEM load instructions and avoiding 2x uint16_t shift+OR VALU ops.
 __device__ __forceinline__ int hip_ld_b2(const void* ptr, int i32) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    int v;
-    __builtin_memcpy(&v, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
-    return v;
+#if defined(__HIP_DEVICE_COMPILE__)
+    using u32_a2_t = uint32_t __attribute__((aligned(2), may_alias));
+    return static_cast<int>(*reinterpret_cast<const u32_a2_t*>(static_cast<const uint16_t*>(ptr) + 2 * i32));
 #else
     const uint16_t* p = static_cast<const uint16_t*>(ptr);
     return static_cast<int>(static_cast<uint32_t>(p[2 * i32]) |

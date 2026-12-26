@@ -138,6 +138,10 @@ void launch_gemm_f16_r1_bf16(const __half* w16, const __half* a16, int M, int N,
                              int out_ld, int y_col0, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemm_f16_r1_f32(const __half* w16, const __half* a16, int M, int N, int K,
                             int out_ld, int y_col0, float* y, cudaStream_t st);
+void launch_gemm_bf16_r1_bf16(const __nv_bfloat16* w, const __nv_bfloat16* a, int M, int N, int K,
+                              int out_ld, int y_col0, __nv_bfloat16* y, cudaStream_t st);
+void launch_gemm_bf16_r1_f32(const __nv_bfloat16* w, const __nv_bfloat16* a, int M, int N, int K,
+                             int out_ld, int y_col0, float* y, cudaStream_t st);
 #endif
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);

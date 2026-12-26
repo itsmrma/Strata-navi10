@@ -46,14 +46,9 @@ __device__ __forceinline__ uint16_t rd16_a2(const uint8_t* p) {
 }
 
 __device__ __forceinline__ uint32_t rd32_a2(const uint8_t* p) {
-#if defined(__GFX12__)
-    uint32_t v;
-    __builtin_memcpy(&v, p, sizeof(v));
-    return v;
-#else
-    const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
-    return static_cast<uint32_t>(__ldg(h)) | (static_cast<uint32_t>(__ldg(h + 1)) << 16);
-#endif
+    // All AMD GCN/RDNA targets support unaligned 32-bit global_load_dword in hardware without traps.
+    using u32_a2_t = uint32_t __attribute__((aligned(2), may_alias));
+    return *reinterpret_cast<const u32_a2_t*>(p);
 }
 
 __device__ __forceinline__ int sign_negate4(uint32_t g, uint32_t s4) {
@@ -1908,8 +1903,8 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_r1_hip(
 #endif
 }
 
-template <int CODE>
-__global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r1_hip(
+template <int CODE, int RP = 3>
+__global__ void __launch_bounds__(256, (RP >= 3) ? 1 : 2) k_expert_iq_w2_r1_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const __half* __restrict__ h_in, float act_scale, float* __restrict__ y) {
@@ -1920,7 +1915,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r1_hip(
     if (static_cast<int>(blockIdx.y) >= n_groups) return;
     alignas(16) __shared__ __half2 xs[GM][KT / 2];  // 16 * 256 * 4 = 16 KiB LDS
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int r0 = static_cast<int>(blockIdx.x) * (8 * RW) + warp * RW;
+    const int r_blk = static_cast<int>(blockIdx.x) * (8 * RW * RP) + warp * RW;
 
     for (int it = static_cast<int>(blockIdx.y); it < n_groups; it += static_cast<int>(gridDim.y)) {
         const int cnt = wl_c[it], s0 = wl_s[it];
@@ -1928,11 +1923,13 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r1_hip(
         if (d.base == nullptr) continue;
         const uint8_t* base = d.base + d.w2off;
 
-        float acc[RW][GM];
+        float acc[RP][RW][GM];
         #pragma unroll
-        for (int j = 0; j < RW; ++j)
+        for (int rp = 0; rp < RP; ++rp)
             #pragma unroll
-            for (int q = 0; q < GM; ++q) acc[j][q] = 0.0f;
+            for (int j = 0; j < RW; ++j)
+                #pragma unroll
+                for (int q = 0; q < GM; ++q) acc[rp][j][q] = 0.0f;
 
         const int total_u4 = cnt * 64;  // 64 uint4 = 512 halves = KT per token
         #pragma unroll 1
@@ -1947,36 +1944,48 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r1_hip(
             #pragma unroll 1
             for (int sl = 0; sl < 2; ++sl) {
                 const int sbi = kt * 2 + sl;
-                __half2 wh[RW][4];
-                float ws[RW], wm[RW];
-                #pragma unroll
-                for (int j = 0; j < RW; ++j) {
-                    int w0 = 0, w1 = 0;
-                    const uint8_t* sb = base + (static_cast<size_t>(r0 + j) * 16u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
-                    dec8_i8<CODE>(sb, lane, w0, w1, ws[j], wm[j]);
-                    unpack_i8_h2(w0, w1, wh[j]);
-                    ws[j] *= act_scale;
-                    wm[j] *= act_scale;
-                }
                 const int hbase = sl * 128 + lane * 4;
-                #pragma unroll 1
-                for (int q = 0; q < cnt; ++q) {
-                    const uint4 raw_x = *reinterpret_cast<const uint4*>(&xs[q][hbase]);
-                    __half2 xh[4];
-                    __builtin_memcpy(xh, &raw_x, 16);
+                #pragma unroll
+                for (int rp = 0; rp < RP; ++rp) {
+                    const int r0 = r_blk + rp * (8 * RW);
+                    __half2 wh[RW][4];
+                    float ws[RW], wm[RW];
                     #pragma unroll
-                    for (int j = 0; j < RW; ++j) acc[j][q] += dot8_h2_prescaled<CODE>(wh[j], ws[j], wm[j], xh);
+                    for (int j = 0; j < RW; ++j) {
+                        int w0 = 0, w1 = 0;
+                        const uint8_t* sb = base + (static_cast<size_t>(r0 + j) * 16u + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+                        dec8_i8<CODE>(sb, lane, w0, w1, ws[j], wm[j]);
+                        unpack_i8_h2(w0, w1, wh[j]);
+                        ws[j] *= act_scale;
+                        wm[j] *= act_scale;
+                    }
+                    #pragma unroll
+                    for (int q = 0; q < GM; ++q) {
+                        if (q < cnt) {
+                            const uint4 raw_x = *reinterpret_cast<const uint4*>(&xs[q][hbase]);
+                            __half2 xh[4];
+                            __builtin_memcpy(xh, &raw_x, 16);
+                            #pragma unroll
+                            for (int j = 0; j < RW; ++j) acc[rp][j][q] += dot8_h2_prescaled<CODE>(wh[j], ws[j], wm[j], xh);
+                        }
+                    }
                 }
             }
             __syncthreads();
         }
 
         #pragma unroll
-        for (int j = 0; j < RW; ++j) {
-            #pragma unroll 1
-            for (int q = 0; q < cnt; ++q) {
-                const float v = wsum32(acc[j][q]);
-                if (lane == 0) y[static_cast<size_t>(order[s0 + q]) * ROWS + r0 + j] = v;
+        for (int rp = 0; rp < RP; ++rp) {
+            const int r0 = r_blk + rp * (8 * RW);
+            #pragma unroll
+            for (int j = 0; j < RW; ++j) {
+                #pragma unroll
+                for (int q = 0; q < GM; ++q) {
+                    if (q < cnt) {
+                        const float v = wsum32(acc[rp][j][q]);
+                        if (lane == 0) y[static_cast<size_t>(order[s0 + q]) * ROWS + r0 + j] = v;
+                    }
+                }
             }
         }
     }
@@ -2140,9 +2149,21 @@ inline void launch_w1_r1_one(const ExpDesc* tab, const int* order, const int* wl
 template <int CODE>
 inline void launch_w2_r1_one(const ExpDesc* tab, const int* order, const int* wl_e, const int* wl_s, const int* wl_c,
                              const int* ng, int need2, const __half* h_in, float act_scale, float* y, cudaStream_t st) {
+    static const int w2_rp = [] {
+        const char* v = std::getenv("NCX_HIP_W2_RP");
+        return v ? std::atoi(v) : 3;
+    }();
     const int gy = std::min(need2, 128);
-    k_expert_iq_w2_r1_hip<CODE><<<dim3(768 / 16, gy), 256, 0, st>>>(
-        tab, order, wl_e, wl_s, wl_c, ng, h_in, act_scale, y);
+    if (w2_rp == 4) {
+        k_expert_iq_w2_r1_hip<CODE, 4><<<dim3(768 / 64, gy), 256, 0, st>>>(
+            tab, order, wl_e, wl_s, wl_c, ng, h_in, act_scale, y);
+    } else if (w2_rp == 2) {
+        k_expert_iq_w2_r1_hip<CODE, 2><<<dim3(768 / 32, gy), 256, 0, st>>>(
+            tab, order, wl_e, wl_s, wl_c, ng, h_in, act_scale, y);
+    } else {
+        k_expert_iq_w2_r1_hip<CODE, 3><<<dim3(768 / 48, gy), 256, 0, st>>>(
+            tab, order, wl_e, wl_s, wl_c, ng, h_in, act_scale, y);
+    }
 }
 
 template <int CODE>
