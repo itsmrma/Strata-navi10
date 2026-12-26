@@ -89,6 +89,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx101_discrete_exact_en
 }
 
 /// Fast Wave32 decode / prompt / MTP switches for discrete RDNA1 (non-WMMA).
+/// Note: STRATA_HIP_PROMPT_F16 is intentionally omitted on gfx1010: rocBLAS FP16 GEMM is only tuned for
+/// gfx103x and regresses Qwen4 prefill by ~21% on RX 5600 XT (4K: 212 vs 257-318 tok/s, 16K: 211 vs 257 tok/s).
 inline std::vector<std::pair<std::string, std::string>> gfx101_discrete_fast_env(
     const char* gcn_arch, bool defaults026) {
     std::vector<std::pair<std::string, std::string>> t;
@@ -99,7 +101,6 @@ inline std::vector<std::pair<std::string, std::string>> gfx101_discrete_fast_env
         {"STRATA_RDNA_Q6K", "1"},
         {"STRATA_RDNA_KQ_ALL", "1"},
         {"STRATA_GR_RDNA", "1"},
-        {"STRATA_HIP_PROMPT_F16", "1"},
         {"STRATA_ADAPT_FETCH", "2"},
         {"STRATA_Q4_ARCH", "1"},
         {"STRATA_MTP_BPE_PREFIX", "32768"},

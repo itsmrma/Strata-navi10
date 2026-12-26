@@ -30,7 +30,7 @@ if [[ -n "$VENV_DIR" && -d "$VENV_DIR/lib" ]]; then
     source "$VENV_DIR/bin/activate"
 fi
 
-export PATH="$SCRIPT_DIR/mistral-5-nano/bin:$STRATA_DIR/terminal/build-hip:$PATH"
+export PATH="$SCRIPT_DIR/mistral-5-nano/bin:$SCRIPT_DIR/terminal/build-hip:$STRATA_DIR/terminal/build-hip:$PATH"
 export STRATA_API_KEY="${STRATA_API_KEY:-strata-local}"
 HOST="${STRATA_HOST:-0.0.0.0}"
 PORT="${STRATA_PORT:-8080}"
@@ -56,7 +56,11 @@ if [[ -z "$CONFIG_FILE" || ! -f "$CONFIG_FILE" ]]; then
 fi
 
 RUNTIME_CFG="/tmp/strata-lan-runtime.json"
-ENGINE_MODE="$(python3 - "$CONFIG_FILE" "$RUNTIME_CFG" "$STRATA_DIR/terminal/build-hip/strata" "$STRATA_DIR/terminal/build-hip/strata-vision" "$SCRIPT_DIR/mistral-5-nano/bin/strata-nemochonk" "$HOST" "$PORT" <<'PYEOF'
+STRATA_BIN_CAND="$SCRIPT_DIR/terminal/build-hip/strata"
+if [[ ! -x "$STRATA_BIN_CAND" ]]; then
+    STRATA_BIN_CAND="$STRATA_DIR/terminal/build-hip/strata"
+fi
+ENGINE_MODE="$(python3 - "$CONFIG_FILE" "$RUNTIME_CFG" "$STRATA_BIN_CAND" "$STRATA_DIR/terminal/build-hip/strata-vision" "$SCRIPT_DIR/mistral-5-nano/bin/strata-nemochonk" "$HOST" "$PORT" <<'PYEOF'
 import json
 import pathlib
 import sys
@@ -121,29 +125,99 @@ if is_nc:
     cfg["env"] = env
     engine_mode = "strata"
 else:
-    if not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
-        cfg["exe"] = strata_exe
+    import glob
     import os
+    explicit_exe = os.environ.get("STRATA_EXE")
+    if explicit_exe and pathlib.Path(explicit_exe).exists():
+        cfg["exe"] = explicit_exe
+    elif pathlib.Path(strata_exe).exists():
+        cfg["exe"] = strata_exe
+    elif not cfg.get("exe") or not pathlib.Path(cfg["exe"]).exists():
+        cfg["exe"] = strata_exe
+
+    # Measured RX 5600 XT 6 GB optimal KV defaults:
+    # --kv int8 --kv-resident 4096 beats k8v4/8192 on prefill (+45-50%, 318 vs 212 tok/s),
+    # decode (39.5 vs 38.0 tok/s), expert cache slots (1557 vs 1516-1539), and KL (0.0070 vs 0.0101).
     qwen_ctx = os.environ.get("STRATA_QWEN_MAX_CTX", "262144")
-    qwen_kv = os.environ.get("STRATA_QWEN_KV", "k8v4")
-    qwen_kv_res = os.environ.get("STRATA_QWEN_KV_RESIDENT", "8192")
+    qwen_kv = os.environ.get("STRATA_QWEN_KV", "int8")
+    qwen_kv_res = os.environ.get("STRATA_QWEN_KV_RESIDENT", "4096")
     qwen_vram_res = os.environ.get("STRATA_QWEN_VRAM_RESERVE", "192")
     args = set_flag("--max-context", qwen_ctx)
     args = set_flag("--kv", qwen_kv)
     args = set_flag("--kv-resident", qwen_kv_res)
     args = set_flag("--vram-reserve-mib", qwen_vram_res)
 
-    if os.environ.get("STRATA_QWEN_MTP"):
-        args = set_flag("--mtp", os.environ["STRATA_QWEN_MTP"])
+    # MTP draft layer auto-detection (set STRATA_QWEN_MTP=off|0 to disable, or a path to override).
+    mtp_env = os.environ.get("STRATA_QWEN_MTP", "").strip()
+    if mtp_env.lower() in ("0", "off", "false", "no"):
+        cleaned = []
+        skip_next = False
+        for i, item in enumerate(args):
+            if skip_next:
+                skip_next = False
+                continue
+            if item in ("--mtp", "--mtp-q4", "--spec-min-p"):
+                if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                    skip_next = True
+                continue
+            cleaned.append(item)
+        args = cleaned
+    else:
+        if mtp_env:
+            args = set_flag("--mtp", mtp_env)
+        elif "--mtp" not in args:
+            search_dirs = []
+            for flag_name in ("--pack", "--native"):
+                if flag_name in args:
+                    idx = args.index(flag_name)
+                    if idx + 1 < len(args):
+                        p = pathlib.Path(args[idx + 1])
+                        search_dirs.extend([p, p.parent])
+            if cfg.get("cwd"):
+                search_dirs.append(pathlib.Path(cfg["cwd"]))
+            for d in search_dirs:
+                if not d.is_dir():
+                    continue
+                for cand_name in ("mtp-rt-iq4nl", "mtp-rt-blk40"):
+                    cand = d / cand_name
+                    if (cand / "dense.bin").is_file() and (cand / "experts.bin").is_file():
+                        args = set_flag("--mtp", str(cand))
+                        break
+                if "--mtp" in args:
+                    break
+
     if os.environ.get("STRATA_QWEN_SPEC"):
         args = set_flag("--spec", os.environ["STRATA_QWEN_SPEC"])
     if "--mtp" in args:
-        if "--spec" not in args:
+        if not os.environ.get("STRATA_QWEN_SPEC"):
             args = set_flag("--spec", "4")
         if "--spec-min-p" not in args:
-            args = set_flag("--spec-min-p", "0.5")
+            args = set_flag("--spec-min-p", os.environ.get("STRATA_QWEN_SPEC_MIN_P", "0.5"))
         if "--mtp-q4" not in args:
-            args = set_flag("--mtp-q4", "proj")
+            args = set_flag("--mtp-q4", os.environ.get("STRATA_QWEN_MTP_Q4", "all"))
+
+    # Prefill chunk: 4096 in headless (~6 GiB free VRAM), auto-step to 2048 if MTP is active on a
+    # desktop session (< 5500 MiB free VRAM) so 4K+ prompts never OOM on 6 GB RX 5600 XT.
+    qwen_prefill = os.environ.get("STRATA_QWEN_PREFILL", "").strip()
+    if qwen_prefill:
+        args = set_flag("--prefill", qwen_prefill)
+    elif "--mtp" in args:
+        free_mib = None
+        for tot_p in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")):
+            used_p = pathlib.Path(tot_p).parent / "mem_info_vram_used"
+            if used_p.is_file():
+                try:
+                    tot = int(pathlib.Path(tot_p).read_text().strip())
+                    used = int(used_p.read_text().strip())
+                    if tot > 0:
+                        free_mib = (tot - used) // (1024 * 1024)
+                        break
+                except OSError:
+                    pass
+        if free_mib is not None and free_mib < 5750:
+            args = set_flag("--prefill", "2048")
+        else:
+            args = set_flag("--prefill", "4096")
 
     # Vision is OFF by default on 6 GB RX 5600 XT to free VRAM/RAM for expert cache slots.
     # Set STRATA_QWEN_VISION=1 to re-enable vision.
@@ -187,64 +261,30 @@ else:
             cleaned.append(item)
         args = cleaned
 
-    # RDNA1 (RX 5600 XT gfx1010) + Zen 3 (Ryzen 7 5700X) Wave32 non-WMMA tuning.
-    # Explicit settings in config.json or environment always win.
+    # RDNA1 (RX 5600 XT gfx1010) Wave32 exact + fast switches and RDNA1 perf preset are built into
+    # `strata` (gfx101_extra.hpp / generate.cpp). Here we set the Ryzen 7 5700X host/CPU switches
+    # not covered by GPU arch defaults and forward any explicit STRATA_* overrides from the shell.
     env = dict(cfg.get("env", {}))
-    qwen_defaults = {
-        # Prompt (exact + FP16 GEMMs + tiled int8 experts)
-        "STRATA_GDN_HEAD": "1",
-        "STRATA_GDN_PP": "2",
-        "STRATA_GDN_CONVL2": "1",
-        "STRATA_GDN_NOY": "1",
-        "STRATA_CVEC_FUSE": "1",
-        "STRATA_PF_PAD": "1",
-        "STRATA_TOPK_REG_MIN_BLOCKS": "4096",
-        "STRATA_EXPERT_I8": "1",
-        "STRATA_HIP_PROMPT_F16": "1",
-        # Decode (Wave32 non-WMMA exact + fast kernels)
-        "STRATA_MMVF_ROWS": "1",
-        "STRATA_ATTN_MERGE_V2": "1",
-        "STRATA_ATTN_V3": "1",
-        "STRATA_SELECT_LONG": "1",
-        "STRATA_EXPERT_V2": "1",
-        "STRATA_EXPERT_V2K": "1",
-        "STRATA_EXPDEC": "1",
-        "STRATA_TSUM": "1",
-        "STRATA_LFUSE": "1",
-        "STRATA_GDN_SPLIT": "1",
-        "STRATA_QFUSE": "1",
-        "STRATA_PLE_BATCH": "1",
-        "STRATA_HEAD_MIX_MULTI": "1",
-        "STRATA_SMALL_UNR": "3",
-        "STRATA_GR_Q32_G": "2",
-        "STRATA_GR_Q8_PFS": "1",
-        "STRATA_ADAPT_OVERLAP": "1",
-        "STRATA_SH_STREAM": "1",
-        "STRATA_SIDE_MIXER": "2",
-        "STRATA_ROUTE_WIN": "1",
-        "STRATA_B6_MMVQ_ROWS": "1",
-        "STRATA_Q80_ROWS1": "1",
-        "STRATA_FUSE_WAIT": "1",
-        "STRATA_FUSE_HITS": "1",
-        "STRATA_SPEC_COST": "1",
-        "STRATA_HC_UPMIX": "1",
-        "STRATA_RDNA_Q6K": "1",
-        "STRATA_RDNA_KQ_ALL": "1",
-        "STRATA_GR_RDNA": "1",
-        # Partial-VRAM 6 GB + Ryzen 7 5700X CPU/PCIe tuning
-        "STRATA_PCIE_FRAC_DEFAULT": "auto",
-        "STRATA_ADAPT_FETCH": "2",
+    host_defaults = {
         "STRATA_L3_PF": "1",
         "STRATA_KV_HOST_LAZY": "1",
-        "STRATA_Q4_ARCH": "1",
         "STRATA_POOL_MWAITX": "1",
-        "STRATA_MTP_BPE_PREFIX": "32768",
     }
-    for k, v in qwen_defaults.items():
+    for k, v in host_defaults.items():
         if k in os.environ:
             env[k] = os.environ[k]
         else:
             env.setdefault(k, v)
+    for k, v in os.environ.items():
+        if k.startswith("STRATA_") and k not in (
+            "STRATA_API_KEY", "STRATA_HOST", "STRATA_PORT", "STRATA_CONFIG",
+            "STRATA_DIR", "STRATA_TERM_DIR", "STRATA_VENV", "STRATA_EXE",
+            "STRATA_QWEN_MAX_CTX", "STRATA_QWEN_KV", "STRATA_QWEN_KV_RESIDENT",
+            "STRATA_QWEN_VRAM_RESERVE", "STRATA_QWEN_VISION", "STRATA_QWEN_MTP",
+            "STRATA_QWEN_SPEC", "STRATA_QWEN_SPEC_MIN_P", "STRATA_QWEN_MTP_Q4",
+            "STRATA_QWEN_PREFILL",
+        ):
+            env[k] = v
     cfg["env"] = env
     engine_mode = "strata"
 
