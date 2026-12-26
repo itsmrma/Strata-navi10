@@ -239,12 +239,15 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     CK(cudaStreamSynchronize(e.st));
 }
 
-static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck) {
+static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck, size_t& h2d_bytes_out) {
     const int pc = (int)ck.toks.size();
     e.reset();
     e.mtp.reset_ring(0);
     if (e.kv_elastic) {
-        if (!e.ensure_kv_for(pc)) { std::fprintf(stderr, "elastic KV: out of memory restoring %d tokens\n", pc); std::exit(5); }
+        if (!e.ensure_kv_for(pc)) {
+            std::fprintf(stderr, "[ncx] elastic KV: out of memory restoring %d tokens\n", pc);
+            return false;
+        }
     }
     e.kv_ensure(pc);
     const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
@@ -279,7 +282,8 @@ static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt&
     }
     ncx_ckpt_restore(e, ck);
     h2d_bytes += ck.blob.size() + (ck.mtp_ok ? ck.hprev.size() * 2 : 0);
-    return h2d_bytes;
+    h2d_bytes_out = h2d_bytes;
+    return true;
 }
 
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
@@ -399,6 +403,68 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
 static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     return ncx_sample_gpu_ptr(e, e.d_logits, row, temp, top_p, min_p, top_k, rng);
 }
+
+// P20: Single-sync multi-row batched GPU logit filter for sampled speculative verify windows (R <= 8).
+// Copies cnt[0..R-1] + first FAST_CAND=256 candidates per row (~16 KiB total) before ONE cudaStreamSynchronize.
+// Any rare row with >256 surviving candidates falls back cleanly to exact ncx_sample_gpu_ptr (100% lossless bit-exact).
+struct NcxBatchSampler {
+    static constexpr int MAX_ROWS = 8;
+    static constexpr int FAST_CAND = 256;
+    float* d_max = nullptr;
+    int32_t* d_cnt = nullptr;
+    int32_t* h_cnt = nullptr;
+    ncx::LogitCand* d_cands = nullptr;
+    ncx::LogitCand* h_cands = nullptr;
+    uint32_t* d_hists = nullptr;
+    float* d_cuts = nullptr;
+    bool init_done = false, init_ok = false;
+    int prepared_rows = 0;
+
+    bool ensure() {
+        if (init_done) return init_ok;
+        init_done = true;
+        if (cudaMalloc((void**)&d_max, MAX_ROWS * sizeof(float)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
+            cudaMallocHost((void**)&h_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMallocHost((void**)&h_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMalloc((void**)&d_hists, (size_t)MAX_ROWS * 256u * sizeof(uint32_t)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cuts, MAX_ROWS * sizeof(float)) == cudaSuccess) {
+            init_ok = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+        return init_ok;
+    }
+
+    void prepare(Engine& e, int n_rows, float temp, float top_p, float min_p, int top_k) {
+        static const bool batch_on = (!std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0) &&
+                                     (!std::getenv("NCX_BATCH_SAMPLE") || std::atoi(std::getenv("NCX_BATCH_SAMPLE")) != 0);
+        prepared_rows = 0;
+        if (!batch_on || n_rows <= 1 || n_rows > MAX_ROWS || !ensure()) return;
+        const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
+        const float offset = (top_p >= 1.0f && min_p > 0.f)
+            ? minp_off
+            : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
+        ncx::launch_filter_logits_batch(e.d_logits, n_rows, VOCAB, offset, d_max, d_cnt, d_cands, FAST_CAND, e.st,
+                                        top_k, d_hists, d_cuts);
+        CK(cudaMemcpyAsync(h_cnt, d_cnt, (size_t)n_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)n_rows * FAST_CAND * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        prepared_rows = n_rows;
+    }
+
+    int sample_row(Engine& e, int r, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+        if (r >= 0 && r < prepared_rows) {
+            const int cnt = (int)h_cnt[r];
+            h_cnt[r] = -1;  // consume once; never allow stale reuse across cycles
+            if (cnt > 0 && cnt <= FAST_CAND) {
+                return ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+            }
+        }
+        return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
+    }
+};
 
 static std::string ncx_pct_decode(const std::string& s) {
     std::string o;
@@ -850,7 +916,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (!best_parked_ckpt->mtp_ok) mtp_live = false;
             have_prev = true;
             const double tr0 = now_s();
-            const size_t h2d_bytes = ncx_park_restore(e, *best_parked, *best_parked_ckpt);
+            size_t h2d_bytes = 0;
+            if (!ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes)) {
+                e.reset();
+                e.mtp.reset_ring(0);
+                live.clear();
+                live_imgs.clear();
+                live_prompt_len = 0;
+                cks.clear();
+                std::printf("ERR context_memory\n");
+                std::fflush(stdout);
+                continue;
+            }
             reused = (int)best_parked_ckpt->toks.size();
             live = best_parked_ckpt->toks;
             live_imgs = new_live_imgs;
@@ -895,6 +972,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (mtp_live) e.mtp_begin_request(ids.data(), (int)ids.size());
         // ---- prefill ----
         const int n = (int)ids.size();
+        // P08: check elastic KV capacity upfront and return ERR context_memory instead of exiting the engine process.
+        if (e.kv_elastic && !e.ensure_kv_for(n)) {
+            e.reset();
+            e.mtp.reset_ring(0);
+            live.clear();
+            live_imgs.clear();
+            live_prompt_len = 0;
+            cks.clear();
+            std::printf("ERR context_memory\n");
+            std::fflush(stdout);
+            continue;
+        }
         live_prompt_len = n;
         int o = reused;
         bool stopped = false;
@@ -955,8 +1044,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     e.prefill_super(ids.data() + o, ps.M, /*want_last_logits=*/o + ps.M == n);
                     e.gdp_tap = nullptr;
                     CK(cudaStreamSynchronize(e.st));  // prefill_super() only queues the pass: the staged states are read below
-                    e.tier.hits += e.pack.experts.size();  // it counts its uploads (misses) only: the DONE line shows both
-                    for (const auto& g : e.pp_stg_groups) e.tier.hits -= g.gs.size();
                     const int pos_end = e.pos;
                     size_t k = 0;
                     for (int r = 0; r < ps.M; r += C) {  // its chunks once more: the drafter's cells, then the checkpoint taken at that chunk end
@@ -1037,16 +1124,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
-        // Speculative decode: greedy by default; opt-in sampled mode (NCX_SPEC_SAMPLED=1) via lossless Target Direct Sample Match.
+        // Speculative decode: lossless Target Direct Sample Match for sampled requests when enabled by arch default or NCX_SPEC_SAMPLED=1.
         // Lossless: each verified row calls the exact same target sampler/RNG as plain decode and stops at the first mismatch.
-        static const bool spec_sampled_on = std::getenv("NCX_SPEC_SAMPLED") && std::atoi(std::getenv("NCX_SPEC_SAMPLED")) != 0;
-        if (g_serve_spec && spec_req && (temp <= 0.f || spec_sampled_on)) {
+        if (g_serve_spec && spec_req && (temp <= 0.f || e.acfg.spec_sampled)) {
             static Spec2* sp_greedy = nullptr;   // keep greedy and sampled cost/acceptance calibration separate
             static Spec2* sp_sampled = nullptr;
             static float last_sampled_temp = -1.f;
             Spec2*& sp_slot = (temp <= 0.f) ? sp_greedy : sp_sampled;
             if (!sp_slot) sp_slot = new Spec2(e);
             Spec2& S = *sp_slot;
+            S.cfg.mtp_gate = temp > 0.f ? e.acfg.spec_gate_sampled : e.acfg.spec_gate;
             if (temp > 0.f) {
                 if (last_sampled_temp > 0.f && std::fabs(temp - last_sampled_temp) > 0.15f) {
                     S.mtp_rate_ratio = 1.0;
@@ -1088,21 +1175,32 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 else if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) finish = "hold";
             } else finish = "nonfinite";
             std::function<int(int)> row_sampler;
+            std::function<void(int)> prepare_sampler;
+            static NcxBatchSampler batch_sampler;
+            batch_sampler.prepared_rows = 0;
             if (temp > 0.f) {
+                prepare_sampler = [&](int n_rows) {
+                    batch_sampler.prepare(e, n_rows, temp, top_p, min_p, top_k);
+                };
                 row_sampler = [&](int r) -> int {
-                    return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
+                    return batch_sampler.sample_row(e, r, row, temp, top_p, min_p, top_k, rng);
                 };
             }
-            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
+            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 1 < e.max_ctx) {
                 if (stop_req()) { finish = "stopped"; break; }
                 const int step_budget = (int)(strata::core::slot_cap(max_new, hold) - gen_cnt);
                 if (step_budget <= 0) {
                     if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) finish = "hold";
                     break;
                 }
-                S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
+                S.cfg.max_t = std::max(1, std::min(std::min(e.acfg.spec_max_t, e.Tmax), e.max_ctx - e.pos - 1));
+                // P08: gracefully end with finish="length" if elastic KV cannot grow further during decode.
+                if (e.kv_elastic && !e.ensure_kv_for(e.pos + S.cfg.max_t)) {
+                    if (!e.ensure_kv_for(e.pos + 1)) { finish = "length"; break; }
+                    S.cfg.max_t = 1;
+                }
                 bool stop = false;
-                const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler);
+                const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler, prepare_sampler);
                 if (!e.logits_finite()) { finish = "nonfinite"; break; }  // same end as below: what this window chose means nothing
                 live.push_back(y);  // y was fed
                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
@@ -1139,6 +1237,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (next == 2) { finish = "stop"; break; }
             if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) { finish = "hold"; break; }
             if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
+            if (e.kv_elastic && !e.ensure_kv_for(e.pos + 1)) { finish = "length"; break; }
             e.forward(&next, 1);
             live.push_back(next);
             e.logits(0, 1);
