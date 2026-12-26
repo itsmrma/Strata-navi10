@@ -129,9 +129,40 @@ Conflicts=graphical.target gdm.service display-manager.service strata.target str
 AllowIsolate=yes
 EOF
 
+cat > /etc/systemd/system/strata-hw-tune.service <<'EOF'
+[Unit]
+Description=Strata AI Safe Headless Hardware Tuning (Stock Limits: GPU COMPUTE profile, CPU EPP performance, THP defer)
+After=systemd-udevd.service multi-user.target
+Before=strata.service strata-mistral5.service
+Conflicts=graphical.target gdm.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 100% stock hardware limits (no overclock, no voltage/power-cap changes):
+# - AMD factory COMPUTE power profile (index 5) keeps GPU clocks steady between CPU-expert waits.
+# - AMD P-State EPP=performance minimizes Zen 3 boost ramp-up latency out of MWAITX.
+# - THP defrag=defer lets Strata's MADV_HUGEPAGE work without synchronous compaction stalls.
+ExecStart=/usr/bin/bash -c '\
+  for d in /sys/class/drm/card*/device; do \
+    [ -w "$d/power_dpm_force_performance_level" ] && [ -w "$d/pp_power_profile_mode" ] && \
+      echo manual > "$d/power_dpm_force_performance_level" && \
+      echo 5 > "$d/pp_power_profile_mode" || true; \
+  done; \
+  for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do \
+    [ -w "$f" ] && echo performance > "$f" || true; \
+  done; \
+  [ -w /sys/kernel/mm/transparent_hugepage/defrag ] && echo defer > /sys/kernel/mm/transparent_hugepage/defrag || true'
+
+[Install]
+WantedBy=strata.target strata-mistral5.target
+EOF
+
 mkdir -p /etc/systemd/system/strata.target.wants /etc/systemd/system/strata-mistral5.target.wants
 ln -sf /etc/systemd/system/strata.service /etc/systemd/system/strata.target.wants/strata.service
 ln -sf /etc/systemd/system/strata-mistral5.service /etc/systemd/system/strata-mistral5.target.wants/strata-mistral5.service
+ln -sf /etc/systemd/system/strata-hw-tune.service /etc/systemd/system/strata.target.wants/strata-hw-tune.service
+ln -sf /etc/systemd/system/strata-hw-tune.service /etc/systemd/system/strata-mistral5.target.wants/strata-hw-tune.service
 if [[ -f /etc/systemd/system/amd-fan-control-strata.service ]]; then
   ln -sf /etc/systemd/system/amd-fan-control-strata.service /etc/systemd/system/strata.target.wants/amd-fan-control-strata.service
   ln -sf /etc/systemd/system/amd-fan-control-strata.service /etc/systemd/system/strata-mistral5.target.wants/amd-fan-control-strata.service
@@ -170,10 +201,11 @@ for line in lines:
         tokens = [
             t for t in tokens
             if t != "rhgb"
-            and not t.startswith(("systemd.unit=", "ttm.pages_limit=", "ttm.page_pool_size=", "amdgpu.gttsize="))
+            and not t.startswith(("systemd.unit=", "ttm.pages_limit=", "ttm.page_pool_size=", "amdgpu.gttsize=", "iommu="))
         ]
         tokens.extend([
             f"systemd.unit={unit}",
+            "iommu=pt",
             f"ttm.pages_limit={ttm_pages}",
             f"ttm.page_pool_size={ttm_pages}",
             f"amdgpu.gttsize={gtt_mib}",

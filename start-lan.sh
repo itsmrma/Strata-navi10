@@ -260,13 +260,13 @@ else:
         if "--mtp-q4" not in args:
             args = set_flag("--mtp-q4", os.environ.get("STRATA_QWEN_MTP_Q4", "all"))
 
-    # Prefill chunk: 4096 in headless (~6 GiB free VRAM), auto-step to 2048 if MTP is active on a
-    # desktop session (< 5750 MiB free VRAM) so 4K+ prompts never OOM on 6 GB RX 5600 XT.
+    # Prefill chunk: 4096 in headless (~6 GiB free VRAM), auto under a desktop session
+    # (< 5750 MiB free VRAM) so 4K+ prompts borrow cache slots cleanly and never OOM on 6 GB RX 5600 XT.
     qwen_prefill = os.environ.get("STRATA_QWEN_PREFILL", "").strip()
     if qwen_prefill:
         args = set_flag("--prefill", qwen_prefill)
     elif "--mtp" in args and not is_headless:
-        args = set_flag("--prefill", "2048")
+        args = set_flag("--prefill", "auto")
     else:
         args = set_flag("--prefill", "4096")
 
