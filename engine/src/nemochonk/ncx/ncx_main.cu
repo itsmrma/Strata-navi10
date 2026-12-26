@@ -1455,9 +1455,20 @@ struct Engine {
 #endif
         else ncx::launch_dequant_q8_h(w.q, w.sc, w.N, w.K, w.fwht, w16, st);
         if (!a16_ready) ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        const int out_ld = (y_ld > 0) ? y_ld : w.N;
+#if defined(STRATA_USE_HIP)
+        static const int r1_pkf16_gemm = [] {
+            const char* v = std::getenv("NCX_RDNA1_PKF16_GEMM");
+            return v ? std::atoi(v) : 1;
+        }();
+        if (r1_pkf16_gemm && arch.cls == ncx::ArchClass::RDNA1) {
+            if (yb) ncx::launch_gemm_f16_r1_bf16(w16, a16, M, w.N, w.K, out_ld, y_col0, yb, st);
+            else ncx::launch_gemm_f16_r1_f32(w16, a16, M, w.N, w.K, out_ld, y_col0, yf, st);
+            return true;
+        }
+#endif
         cublasSetStream(cb, st);
         const float one = 1.0f, zero = 0.0f;
-        const int out_ld = (y_ld > 0) ? y_ld : w.N;
         for (int n0 = 0; n0 < w.N; n0 += nsl) {
             const int nn = std::min(nsl, w.N - n0);
             const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,

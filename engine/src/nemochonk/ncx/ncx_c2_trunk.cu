@@ -361,6 +361,22 @@ struct YArgs {
 // and half another.  Lane l returns the sum of row l >> lane_shift<NC>().
 template <int NC>
 __device__ __forceinline__ constexpr int lane_shift() { return NC > 4 ? 2 : NC > 2 ? 3 : NC > 1 ? 4 : 5; }
+__device__ __forceinline__ float shx_dpp(float v, int o) {
+#if defined(__HIP_DEVICE_COMPILE__) && ( \
+    defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__))
+    if (o == 1) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    if (o == 2) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    if (o == 4) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    if (o == 8) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    if (o == 16) return __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+#endif
+    return __shfl_xor_sync(0xffffffffu, v, o);
+}
+
 template <int NC>
 __device__ __forceinline__ float warp_sums(const float (&acc)[NC], int lane) {
     constexpr int NP = 32 >> lane_shift<NC>();
@@ -374,11 +390,11 @@ __device__ __forceinline__ float warp_sums(const float (&acc)[NC], int lane) {
         #pragma unroll
         for (int m = 0; m < n; ++m) {
             const float keep = up ? v[m + n] : v[m], send = up ? v[m] : v[m + n];
-            v[m] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+            v[m] = keep + shx_dpp(send, o);
         }
     }
     #pragma unroll
-    for (int k = 32 / NP / 2; k > 0; k >>= 1) v[0] += __shfl_xor_sync(0xffffffffu, v[0], k);
+    for (int k = 32 / NP / 2; k > 0; k >>= 1) v[0] += shx_dpp(v[0], k);
     return v[0];
 }
 

@@ -130,6 +130,12 @@ void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, cons
 void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st);
 void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st);
 void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y, cudaStream_t st);
+#if defined(STRATA_USE_HIP)
+void launch_gemm_f16_r1_bf16(const __half* w16, const __half* a16, int M, int N, int K,
+                             int out_ld, int y_col0, __nv_bfloat16* y, cudaStream_t st);
+void launch_gemm_f16_r1_f32(const __half* w16, const __half* a16, int M, int N, int K,
+                            int out_ld, int y_col0, float* y, cudaStream_t st);
+#endif
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,

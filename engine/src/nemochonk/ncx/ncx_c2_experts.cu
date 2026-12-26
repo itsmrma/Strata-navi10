@@ -251,16 +251,33 @@ struct X {
 };
 
 // ------------------------------------------------------------------------------------------------ sums of a row
-__device__ __forceinline__ float shx(float v, int o) { return __shfl_xor_sync(0xffffffffu, v, o); }
+template <int O>
+__device__ __forceinline__ float shx_t(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && ( \
+    defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__))
+    if constexpr (O == 1) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    else if constexpr (O == 2) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    else if constexpr (O == 4) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    else if constexpr (O == 8) return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    else if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    else return __shfl_xor_sync(0xffffffffu, v, O);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
+}
 // 8 lanes (ib) x 4 values, the order of warp_sum_f32.  At the first levels half of the lanes keep some values and half the others
 // (an addition does not depend on the order of its two terms).  Every lane of the row returns the sum.
 __device__ __forceinline__ float row_sum(const float (&v)[4], int lane) {
     const bool b4 = lane & 4, b2 = lane & 2;
-    const float k0 = (b4 ? v[2] : v[0]) + shx(b4 ? v[0] : v[2], 4), k1 = (b4 ? v[3] : v[1]) + shx(b4 ? v[1] : v[3], 4);
-    float k = (b2 ? k1 : k0) + shx(b2 ? k0 : k1, 2);
-    k += shx(k, 1);
-    k += shx(k, 4);
-    return k + shx(k, 2);
+    const float k0 = (b4 ? v[2] : v[0]) + shx_t<4>(b4 ? v[0] : v[2]), k1 = (b4 ? v[3] : v[1]) + shx_t<4>(b4 ? v[1] : v[3]);
+    float k = (b2 ? k1 : k0) + shx_t<2>(b2 ? k0 : k1);
+    k += shx_t<1>(k);
+    k += shx_t<4>(k);
+    return k + shx_t<2>(k);
 }
 
 // The same formula as act_relu2 of ncx_kernels.cu

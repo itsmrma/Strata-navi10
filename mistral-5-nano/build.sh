@@ -41,8 +41,19 @@ for libdir in "$ROCM_PATH/lib" "$SITE_PKGS/_rocm_sdk_libraries_gfx101X_dgpu/lib"
     [[ -d "$libdir" ]] && export LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}"
 done
 
+NC_CPU_OPT_ZNVER3="${NC_CPU_OPT_ZNVER3:-auto}"
+if [[ "$NC_CPU_OPT_ZNVER3" == "auto" ]]; then
+    if grep -qE '^vendor_id[[:space:]]*:[[:space:]]*AuthenticAMD' /proc/cpuinfo 2>/dev/null && \
+       grep -qE '^cpu family[[:space:]]*:[[:space:]]*25$' /proc/cpuinfo 2>/dev/null; then
+        NC_CPU_OPT_ZNVER3="ON"
+    else
+        NC_CPU_OPT_ZNVER3="OFF"
+    fi
+fi
+
 echo "[mistral-5-nano/build] ROCM_PATH=$ROCM_PATH"
 echo "[mistral-5-nano/build] NC_HIP_ARCH=$NC_HIP_ARCH"
+echo "[mistral-5-nano/build] NC_CPU_OPT_ZNVER3=$NC_CPU_OPT_ZNVER3"
 echo "[mistral-5-nano/build] BUILD_DIR=$BUILD_DIR"
 
 cmake -G Ninja \
@@ -51,7 +62,8 @@ cmake -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
     -DCMAKE_HIP_COMPILER="$ROCM_PATH/llvm/bin/clang++" \
-    -DNC_HIP_ARCH="$NC_HIP_ARCH"
+    -DNC_HIP_ARCH="$NC_HIP_ARCH" \
+    -DNC_CPU_OPT_ZNVER3="$NC_CPU_OPT_ZNVER3"
 
 ninja -C "$BUILD_DIR" ncx nc_vmm_probe nc_unit_test ncx_cpu_expert_test
 

@@ -128,12 +128,17 @@ add_executable(nc_vmm_probe ${CMAKE_CURRENT_SOURCE_DIR}/nc_vmm_probe.cu)
 target_link_libraries(nc_vmm_probe PRIVATE nemochonk_core)
 
 # ---- ncx CPU routed experts (nc-cuda lane): baseline TU + AVX2 / AVX-512 TUs with per-file flags, chosen at runtime ----
+option(NC_CPU_OPT_ZNVER3 "Opt-in AMD Zen 3 (Ryzen 5000) tuning for AVX2/C2 CPU expert kernels (znver3 scheduling, BMI/BMI2 bextr, FMA)" OFF)
 set(_ncx_cpuexp_srcs ${_nc_dir}/ncx/ncx_cpu_expert.cpp)
 if(_nc_is_x86)
   list(APPEND _ncx_cpuexp_srcs ${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx512vnni.cpp
        ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_c2.cpp)
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_c2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  if(NC_CPU_OPT_ZNVER3 AND NOT WIN32)
+    set_property(SOURCE ${_nc_dir}/ncx/ncx_cpu_expert.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_avx2q.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx2.cpp ${_nc_dir}/ncx/ncx_cpu_expert_c2.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS "-march=znver3;-mtune=znver3;-mbmi;-mbmi2")
+  endif()
   set_source_files_properties(${_nc_dir}/ncx/ncx_cpu_expert_avx512.cpp ${_nc_dir}/ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
 endif()
 add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})
