@@ -2187,6 +2187,49 @@ struct IqGrpBuf {
 };
 static IqGrpBuf g_iq_grp;
 
+// Synchronize stream and clear pointers before reallocating grouped-prefill scratch so a failed cudaMalloc
+// never leaves a freed dangling pointer in gs.order / gs.wl that subsequent kernel launches would dereference.
+inline bool ensure_iq_grp_buf(IqGrpBuf& gs, int np, int need2, cudaStream_t st) {
+    const bool grow1 = (np > gs.cap1) || !gs.order;
+    const bool grow2 = (need2 > gs.cap2) || !gs.wl;
+    if ((grow1 && gs.order) || (grow2 && gs.wl)) {
+        (void)cudaStreamSynchronize(st);
+    }
+    if (grow1) {
+        if (gs.order) { (void)cudaFree(gs.order); gs.order = nullptr; }
+        gs.cap1 = 0;
+        const int cap = std::max(np, 4096);
+        int* p = nullptr;
+        if (cudaMalloc(&p, static_cast<size_t>(cap) * sizeof(int)) == cudaSuccess) {
+            gs.order = p;
+            gs.cap1 = cap;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (grow2) {
+        if (gs.wl) { (void)cudaFree(gs.wl); gs.wl = nullptr; }
+        gs.cap2 = 0;
+        const int cap = std::max(need2, 2048);
+        int* p = nullptr;
+        if (cudaMalloc(&p, static_cast<size_t>(cap) * 9 * sizeof(int)) == cudaSuccess) {
+            gs.wl = p;
+            gs.cap2 = cap;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (!gs.ng) {
+        int* p = nullptr;
+        if (cudaMalloc(&p, 4 * sizeof(int)) == cudaSuccess) {
+            gs.ng = p;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    return gs.order != nullptr && gs.wl != nullptr && gs.ng != nullptr;
+}
+
 inline bool try_launch_expert_pairs_iq_hip(
     const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
     ExpertScratch& sc, cudaStream_t st, int mode, int cur_T) {
@@ -2202,20 +2245,7 @@ inline bool try_launch_expert_pairs_iq_hip(
     if (grp_env != 0 && gen == 9 && r1_fp16_env != 0 && cur_T >= 9 && mode == 0 && sc.aq != nullptr) {
         auto& gs = g_iq_grp;
         const int need2 = 512 + (np + 15) / 16;
-        if (np > gs.cap1) {
-            if (gs.order) cudaFree(gs.order);
-            gs.cap1 = std::max(np, 4096);
-            if (cudaMalloc(&gs.order, static_cast<size_t>(gs.cap1) * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap1 = 0; }
-        }
-        if (need2 > gs.cap2) {
-            if (gs.wl) cudaFree(gs.wl);
-            gs.cap2 = std::max(need2, 2048);
-            if (cudaMalloc(&gs.wl, static_cast<size_t>(gs.cap2) * 9 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap2 = 0; }
-        }
-        if (!gs.ng) {
-            if (cudaMalloc(&gs.ng, 4 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.ng = nullptr; }
-        }
-        if (gs.order && gs.wl && gs.ng) {
+        if (ensure_iq_grp_buf(gs, np, need2, st)) {
             int* wl_e = gs.wl;
             int* wl_s = gs.wl + gs.cap2;
             int* wl_c = gs.wl + 2 * gs.cap2;
@@ -2235,20 +2265,7 @@ inline bool try_launch_expert_pairs_iq_hip(
             c1 != DC_Q4_K && c2 != DC_Q4_K && c1 != DC_Q2_K && c2 != DC_Q2_K && c1 != DC_Q5_K && c2 != DC_Q5_K) {
             auto& gs = g_iq_grp;
             const int need2 = 512 + (np + 15) / 16;
-            if (np > gs.cap1) {
-                if (gs.order) cudaFree(gs.order);
-                gs.cap1 = std::max(np, 4096);
-                if (cudaMalloc(&gs.order, static_cast<size_t>(gs.cap1) * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap1 = 0; }
-            }
-            if (need2 > gs.cap2) {
-                if (gs.wl) cudaFree(gs.wl);
-                gs.cap2 = std::max(need2, 2048);
-                if (cudaMalloc(&gs.wl, static_cast<size_t>(gs.cap2) * 9 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap2 = 0; }
-            }
-            if (!gs.ng) {
-                if (cudaMalloc(&gs.ng, 4 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.ng = nullptr; }
-            }
-            if (gs.order && gs.wl && gs.ng) {
+            if (ensure_iq_grp_buf(gs, np, need2, st)) {
                 const int stride = gs.cap2;
                 int* b_e = gs.wl;
                 int* b_s = gs.wl + 3 * stride;
@@ -2264,20 +2281,7 @@ inline bool try_launch_expert_pairs_iq_hip(
         } else if (gen == 10) {
             auto& gs = g_iq_grp;
             const int need2 = 512 + (np + 7) / 8;
-            if (np > gs.cap1) {
-                if (gs.order) cudaFree(gs.order);
-                gs.cap1 = std::max(np, 4096);
-                if (cudaMalloc(&gs.order, static_cast<size_t>(gs.cap1) * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap1 = 0; }
-            }
-            if (need2 > gs.cap2) {
-                if (gs.wl) cudaFree(gs.wl);
-                gs.cap2 = std::max(need2, 2048);
-                if (cudaMalloc(&gs.wl, static_cast<size_t>(gs.cap2) * 9 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.cap2 = 0; }
-            }
-            if (!gs.ng) {
-                if (cudaMalloc(&gs.ng, 4 * sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); gs.ng = nullptr; }
-            }
-            if (gs.order && gs.wl && gs.ng) {
+            if (ensure_iq_grp_buf(gs, np, need2, st)) {
                 int* wl_e = gs.wl;
                 int* wl_s = gs.wl + gs.cap2;
                 int* wl_c = gs.wl + 2 * gs.cap2;

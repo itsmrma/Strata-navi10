@@ -1480,6 +1480,12 @@ class StrataEngine:
         # 0xC0000005 and this text told the reporter to close programs.
         ram_in_log = re.search(r"bad_alloc|cannot allocate memory|not enough memory|out of memory", tail, re.I)
         windows = sys.platform == "win32"
+        gpu_fault = next((x.strip() for x in reversed(tail.splitlines())
+                          if re.search(r"memory access fault|gpu.*page fault|page fault|illegal memory access|hsa_status_error|hip error|cuda error|gpu hang|gpu reset", x, re.I)), "")
+        if gpu_fault and rc != -9 and not ram_in_log:
+            return ("The graphics card reported a fault (" + gpu_fault[:200] + "). That is a GPU or engine fault, not a lack of RAM "
+                    "(check: sudo dmesg | grep -i -E 'page fault|amdgpu|nvrm|gpu'). If it repeats, please report it "
+                    "on the Issues page of strata-c2-lite (not to Strata), with the engine log.")
         if rc != -9 and not ram_in_log and engine_crashed(rc):
             return ("The engine crashed (" + engine_exit_words(rc) + "). That is a fault in the engine itself, not a lack of memory: closing other "
                     "programs or choosing a smaller model will not help. Please report it on the Issues page of strata-c2-lite (not to Strata), with the engine log"
@@ -1489,11 +1495,23 @@ class StrataEngine:
             return ("The engine aborted (" + engine_exit_words(rc) + "). Check the engine log "
                     "for the cause. If it repeats, please report it "
                     "on the Issues page of strata-c2-lite (not to Strata), with the engine log.")
+        if not windows and rc is not None and rc < 0 and rc != -9 and not ram_in_log:
+            return ("The engine was ended by a signal (" + engine_exit_words(rc) + "), not an out-of-memory kill. "
+                    "Check the engine log and kernel log (sudo dmesg | grep -i -E 'page fault|amdgpu|nvrm|segfault') for the cause.")
+        if rc is not None and rc > 0 and not engine_crashed(rc) and not ram_in_log:
+            last_any = next((x.strip() for x in reversed(tail.splitlines()) if x.strip() and not x.strip().startswith("[strata]")), "")
+            detail = f". Its last log line: {last_any[:200]}" if last_any else ""
+            return (f"The engine exited ({engine_exit_words(rc)}){detail}. That is not an out-of-memory kill; check the engine log for the cause.")
         if windows and not ram_in_log:
             return ("The engine ended and Windows gave no exit status, so the cause is not known. It is not known to be a memory problem: "
                     "Windows slows down when it runs short of memory, it does not end programs. If it repeats, please report it "
                     "on the Issues page of strata-c2-lite (not to Strata), with the engine log and the Application error entry of Windows Event Viewer "
                     "(Windows Logs, Application: the faulting module and offset).")
+        if not windows and rc is None and not ram_in_log:
+            return ("The engine ended and its exit status was unavailable. Common causes on Linux are running out of RAM "
+                    "(OOM killer) or a GPU/driver fault such as a page fault (check: sudo dmesg | grep -i -E "
+                    "'killed process|out of memory|page fault|amdgpu|nvrm|gpu'). If dmesg shows no out-of-memory kill, "
+                    "inspect the GPU/kernel log and the engine log rather than closing programs for RAM.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")

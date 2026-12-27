@@ -7495,6 +7495,45 @@ class SilentEngine(unittest.TestCase):
             self.assertNotIn("running out of RAM", win)
             self.assertIn("Event Viewer", win)
             self.assertIn("running out of RAM", engine.death_note() if sys.platform != "win32" else "running out of RAM")   # Linux keeps its hint
+            if sys.platform != "win32":
+                self.assertIn("page fault", engine.death_note())
+
+    def test_death_note_reports_gpu_fault_and_non_oom_signal_without_blaming_ram(self):
+        self._as_a_posix_pc()
+        import signal
+        import tempfile
+        engine = self.bare(0.3)
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            # ROCm/KFD GPU VM page fault in stderr log with unavailable exit status or SIGABRT
+            with open(engine.log_path, "w", encoding="utf-8") as f:
+                f.write("Memory access fault by GPU node-1 (Agent handle: 0x1234) on address 0x7f7064f44000. Reason: Page not present.\n")
+            for rc in (None, -int(signal.SIGABRT)):
+                engine.proc.poll.return_value = rc
+                engine.proc.wait.return_value = rc
+                engine._last_exit_code = None
+                with self.subTest(case="gpu_fault", rc=rc):
+                    note = engine.death_note()
+                    self.assertIn("graphics card reported a fault", note)
+                    self.assertIn("Memory access fault", note)
+                    self.assertIn("page fault", note)
+                    self.assertNotIn("running out of RAM", note)
+            # Non-OOM signal (e.g. SIGTRAP / SIGTERM) without OOM log
+            open(engine.log_path, "w").close()
+            engine.proc.poll.return_value = -int(signal.SIGTERM)
+            engine._last_exit_code = None
+            note = engine.death_note()
+            self.assertIn("not an out-of-memory kill", note)
+            self.assertNotIn("running out of RAM", note)
+            # Non-zero exit code from ncx with non-strata prefix log
+            with open(engine.log_path, "w", encoding="utf-8") as f:
+                f.write("[c2] too many expert moves in one token\n")
+            engine.proc.poll.return_value = 7
+            engine._last_exit_code = None
+            note = engine.death_note()
+            self.assertIn("exit code 7", note)
+            self.assertIn("too many expert moves", note)
+            self.assertNotIn("running out of RAM", note)
 
     @mock.patch("serve.server.rttime_limit_note", lambda: "")
     def test_ram_is_still_named_when_the_log_or_the_kill_says_so(self):

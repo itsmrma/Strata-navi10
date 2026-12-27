@@ -9,6 +9,7 @@
 #include "nc_http_server.hpp"
 #include "ncx/ncx_gdp_halo_plan.hpp"
 #include "ncx/ncx_iq_codec.cuh"
+#include "ncx/ncx_pool_residency.hpp"
 #include "ncx/ncx_prefill_clamp.hpp"
 
 #include <algorithm>
@@ -3103,6 +3104,56 @@ static bool test_ncx_tmax_clamp_11238() {
     return ok;
 }
 
+static bool test_ncx_elastic_pool_c2_residency() {
+    bool ok = true;
+    constexpr int NEXP = 512;
+    constexpr int NHOT = 256;
+    constexpr int NHOT_AFTER_SHRINK = 220;
+    std::vector<int> res(4 * NEXP, -1);
+    std::vector<int> slot_g(NHOT + 16, -1);
+    std::vector<char> tab_dirty(4, 0);
+
+    // Hot slot inside live range vs trimmed tail vs scratch slot.
+    ok &= ncx::hot_slot_live(0, NHOT_AFTER_SHRINK);
+    ok &= ncx::hot_slot_live(NHOT_AFTER_SHRINK - 1, NHOT_AFTER_SHRINK);
+    ok &= !ncx::hot_slot_live(-1, NHOT_AFTER_SHRINK);
+    ok &= !ncx::hot_slot_live(NHOT_AFTER_SHRINK, NHOT_AFTER_SHRINK);
+    ok &= !ncx::hot_slot_live(NHOT - 1, NHOT_AFTER_SHRINK);
+
+    // Simulate Turn 1 decode leaving an in-flight C2 promotion targeting tail slot 250 (which Turn 2 KV shrink unmaps).
+    const int g_tail = 2 * NEXP + 17;
+    const int g_live = 1 * NEXP + 9;
+    const int g_scratch = 3 * NEXP + 5;
+    slot_g[250] = -1;  // evicted by shrink_hot_pool_for_kv()
+    slot_g[42] = g_live;
+    res[g_scratch] = NHOT + 2;  // scratch slot (>= NHOT) must not be touched by hot-tail sanitizer
+
+    // Landing into a trimmed/unmapped tail slot must NEVER resurrect res[g_tail] = 250.
+    ok &= !ncx::land_c2_promo_slot(g_tail, 250, NHOT_AFTER_SHRINK, res, slot_g);
+    ok &= (res[g_tail] == -1);
+    // Landing into a still-live matching slot succeeds.
+    ok &= ncx::land_c2_promo_slot(g_live, 42, NHOT_AFTER_SHRINK, res, slot_g);
+    ok &= (res[g_live] == 42);
+    // Even if slot_g still matched, a trimmed slot >= nhot_active is refused and any stale res entry is cleared.
+    slot_g[251] = g_tail;
+    res[g_tail] = 251;
+    ok &= !ncx::land_c2_promo_slot(g_tail, 251, NHOT_AFTER_SHRINK, res, slot_g);
+    ok &= (res[g_tail] == -1);
+
+    // Sanitizer clears any stale hot-slot residency in [nhot_active, nhot) and marks affected layers dirty, leaving live & scratch intact.
+    res[g_tail] = 240;
+    const int cleared = ncx::sanitize_trimmed_hot_res(NHOT_AFTER_SHRINK, NHOT, res, tab_dirty, NEXP);
+    ok &= (cleared == 1);
+    ok &= (res[g_tail] == -1);
+    ok &= (tab_dirty[2] == 1 && tab_dirty[1] == 0 && tab_dirty[3] == 0);
+    ok &= (res[g_live] == 42);
+    ok &= (res[g_scratch] == NHOT + 2);
+
+    std::printf("[%s] ncx elastic pool shrink + C2 residency invariants: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_iq1s_codec_parity() {
     bool ok = true;
     ok &= ncx::is_gguf_iq_code(ncx::DC_IQ1_S);
@@ -3203,6 +3254,7 @@ int main() {
     ok &= test_serve_hold_bounds();
     ok &= test_random_default_seed();
     ok &= test_ncx_tmax_clamp_11238();
+    ok &= test_ncx_elastic_pool_c2_residency();
     ok &= test_iq1s_codec_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

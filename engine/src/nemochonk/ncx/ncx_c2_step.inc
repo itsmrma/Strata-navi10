@@ -227,9 +227,9 @@ void Engine::c2_land(bool all) {
             CK(q);
         }
         for (auto& [g, s] : b.mv) {
-            tier.res[(size_t)g] = s;
             c.busy[(size_t)s] = 0;
             c.inflight[(size_t)g] = 0;
+            ncx::land_c2_promo_slot(g, s, tier.nhot_active, tier.res, tier.slot_g);
             c.changed.push_back(g);
         }
         c.ev_free.push_back(b.ev);
@@ -266,8 +266,9 @@ void Engine::c2_places() {
     if (c.changed.size() > (size_t)ncx::c2::DELTAS) { std::fprintf(stderr, "[c2] too many expert moves in one token\n"); std::exit(7); }
     for (int g : c.changed) {
         const int r = tier.res[(size_t)g];
-        c.on[(size_t)g] = r >= 0;
-        c.in->delta[n++] = ncx::c2::Delta{g, 0, r >= 0 ? tier.d_pool + tier.slot_off[(size_t)r] : nullptr};
+        const bool live = ncx::hot_slot_live(r, tier.nhot_active);
+        c.on[(size_t)g] = live;
+        c.in->delta[n++] = ncx::c2::Delta{g, 0, live ? tier.d_pool + tier.slot_off[(size_t)r] : nullptr};
     }
     c.in->n_delta = n;
     c.changed.clear();

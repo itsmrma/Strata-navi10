@@ -972,6 +972,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (mtp_live) e.mtp_begin_request(ids.data(), (int)ids.size());
         // ---- prefill ----
         const int n = (int)ids.size();
+        // Release any leftover prefill borrow (e.g. after a 1-token reply) before elastic KV growth so shrink_hot_pool_for_kv() can run.
+        if (e.kv_elastic && e.pp_on) e.pp_end();
         // P08: check elastic KV capacity upfront and return ERR context_memory instead of exiting the engine process.
         if (e.kv_elastic && !e.ensure_kv_for(n)) {
             e.reset();

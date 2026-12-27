@@ -14,6 +14,7 @@
 #include "nc_sampling.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
+#include "ncx_pool_residency.hpp"
 #include "ncx_prefill_clamp.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
@@ -3915,6 +3916,10 @@ void Engine::setup_experts() {
 
 void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     if (!pool_elastic || tier.nhot_active <= 0) return;
+    // Settle all in-flight C2 promotion batches and invalidate c2->synced BEFORE unmapping tail VMM chunks.
+    // Without this, a pending c2_land() can later resurrect tier.res[g] = s for a trimmed/unmapped slot s >= nhot_active,
+    // or c2->on[g] can stay 1 after the slot was unmapped, causing GPU VM page faults on the next prefill/decode step.
+    c2_settle();
     CK(cudaStreamSynchronize(st));
     if (st2) CK(cudaStreamSynchronize(st2));
     if (st3) CK(cudaStreamSynchronize(st3));
@@ -3954,6 +3959,9 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
         new_end = scratch_end;
     }
     tier.nhot_active = nh;
+    if (nh < old_nhot) {
+        ncx::sanitize_trimmed_hot_res(tier.nhot_active, tier.nhot, tier.res, tab_dirty, NEXP);
+    }
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     const size_t freed = pool_arena.trim_to(new_end);
     if (d_tab_all) {
@@ -5268,7 +5276,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         for (int e = 0; e < NEXP; ++e) {
             if (by_e[(size_t)e].empty()) continue;
             const int g = base_g + e;
-            if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
+            if (ncx::hot_slot_live(tier.res[(size_t)g], tier.nhot_active)) { resident.push_back(e); continue; }
             if (source_home(g) == HOME_PINNED) pinned_miss.push_back(e);
             else non_pinned.push_back(e);
         }
@@ -5288,7 +5296,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     } else {
         for (int e = 0; e < NEXP; ++e) {
             if (by_e[(size_t)e].empty()) continue;
-            if (tier.res[(size_t)(base_g + e)] >= 0) { resident.push_back(e); continue; }
+            if (ncx::hot_slot_live(tier.res[(size_t)(base_g + e)], tier.nhot_active)) { resident.push_back(e); continue; }
             // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
             if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
             else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
