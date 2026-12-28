@@ -79,6 +79,19 @@ inline std::vector<std::pair<std::string, std::string>> gfx101_discrete_exact_en
         {"STRATA_SMALL_UNR", "3"},
         {"STRATA_GR_Q32_G", "2"},
         {"STRATA_GR_Q8_PFS", "1"},
+        // VRAM packing & zero-ULP RDNA1 decode/prompt optimizations (RX 5600 XT 6 GB)
+        {"STRATA_NATIVE_DENSE_ARENA", "1"},
+        {"STRATA_ROPE_TABLE_SKIP", "1"},
+        {"STRATA_MTP_SLIM", "1"},
+        {"STRATA_PLE_DEDUP", "1"},
+        {"STRATA_GU_NT512", "1"},
+        {"STRATA_ZERO_COPY_COMBINE", "1"},
+        {"STRATA_FUSE_CONVAB", "1"},
+        {"STRATA_ONE_TOKEN_COMMIT", "1"},
+        {"STRATA_FUSE_HEAD_GR", "1"},
+        {"STRATA_QSA_SPLIT_ATTN", "1"},
+        {"STRATA_MTP_CATCHUP_ALL", "1"},
+        {"STRATA_GR_FUSED", "1"},
         // Online CPU/PCIe miss-share calibration (PcieAuto) for partial-VRAM MoE decode
         {"STRATA_PCIE_FRAC_DEFAULT", "auto"},
     };
@@ -101,13 +114,21 @@ inline std::vector<std::pair<std::string, std::string>> gfx101_discrete_fast_env
     if (!gfx_arch_is_discrete_rdna1(gcn_arch)) return t;
     if (gfx101_fast_defaults_disabled(defaults026)) return t;
     t = {
+        {"STRATA_HC_Q8", "1"},
         {"STRATA_HC_UPMIX", "1"},
         {"STRATA_RDNA_Q6K", "1"},
         {"STRATA_RDNA_KQ_ALL", "1"},
         {"STRATA_GR_RDNA", "1"},
         {"STRATA_ADAPT_FETCH", "2"},
         {"STRATA_Q4_ARCH", "1"},
+        // Keep 3-pass non-WMMA LSA scan off on gfx101x: STRATA_Q4_ARCH=1 otherwise turns it on at >=64K,
+        // regressing 160K qsa select 4.8x (57.6s -> 12.0s) and 160K prefill 548.7 -> 654.6 tok/s on RX 5600 XT.
+        {"STRATA_QSA_LSA_SCAN", "0"},
         {"STRATA_MTP_BPE_PREFIX", "32768"},
+        {"STRATA_MTP_2TIER_VOCAB", "1"},
+        // Lossless speculative rejection sampling for sampled requests (temp >= 0.6; argmax below 0.6 / greedy).
+        {"STRATA_SPEC_PROB", "1"},
+        {"STRATA_SPEC_MIN_TEMP", "0.6"},
         {"STRATA_PREFILL_CPU_SHARE", "auto"},
         {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
         {"STRATA_PREFILL_CPU_SHARE_MAX", "4096"},

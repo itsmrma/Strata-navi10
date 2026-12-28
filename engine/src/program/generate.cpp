@@ -5747,7 +5747,6 @@ int main(int argc, char** argv) {
                 {"STRATA_FUSE_HITS", "1"},
             };
             for (const auto& kv : kRdna2Perf) {
-                if (is_rdna1 && std::strcmp(kv[0], "STRATA_HIP_EXP8") == 0) continue;
                 if (rdna2_full || std::strcmp(kv[0], "STRATA_GR_RDNA") != 0) set_rdna2_default(kv[0], kv[1]);
             }
 #if defined(STRATA_Q4_OPT)
@@ -12235,8 +12234,22 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
         // #10791: discrete Linux HIP cards allocate HIP graphs + rocBLAS/hipBLASLt workspaces after the expert cache
         // (~400-650 MiB on gfx12/RDNA4); pricing at least 512 MiB keeps the requested --vram-reserve-mib honest for Wayland/amdgpu.
-        if (!uma_clamped && !wddm_discrete && spill_discrete_gpu() && !strata::qwen_defaults_026())
-            late_mib = std::max<int64_t>(late_mib, int64_t{512});
+        // Discrete RDNA1 (gfx101x) does not use hipBLASLt and measures ~180 MiB of post-cache verify/graph allocations
+        // (draft head is priced separately via mtp_bind), so 224 MiB preserves full headroom while reclaiming ~245 expert slots on 6 GB cards.
+        if (!uma_clamped && !wddm_discrete && spill_discrete_gpu() && !strata::qwen_defaults_026()) {
+            int64_t hip_late = 512;
+            {
+                cudaDeviceProp lprop{};
+                int ldev = 0;
+                if (cudaGetDevice(&ldev) == cudaSuccess && cudaGetDeviceProperties(&lprop, ldev) == cudaSuccess &&
+                    strata::kernels::gfx_arch_is_gfx101x(lprop.gcnArchName)) {
+                    hip_late = 224;
+                }
+            }
+            if (const char* v = ::strata::program::RuntimeConfig::value("STRATA_HIP_LATE_MIB"); v != nullptr && *v != '\0')
+                hip_late = std::max<int64_t>(0, std::atoll(v));
+            late_mib = std::max<int64_t>(late_mib, hip_late);
+        }
 #endif
         // Streamed KV in --batch mode creates per-slot QSA stream_opt graph nodes; reserve modest
         // extra graph-instantiate headroom so tight cards never OOM on verify batch graph capture.

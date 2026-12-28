@@ -10,12 +10,14 @@
 
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
 #include "strata/kernels/hip_unsloth_wmma.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 
 #define GGML_COMMON_DECL_HIP
 #define GGML_COMMON_IMPL_HIP
 #include "strata/quant/strata-quant-common.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 
 namespace strata::kernels::hip_unsloth {
@@ -371,11 +373,234 @@ __global__ void __launch_bounds__(256) hip_dp4a_mmvq_kernel(
     }
 }
 
+// ===========================================================================
+// 1b. RDNA1 (gfx101x) Packed FP16 (v_pk_fma_f16) Q8_0 Multi-Column Decode GEMV
+//     On gfx1010 (no v_dot4_i32_i8), SDWA dp4a costs 6 VALU ops per 4 MACs per col.
+//     Here we stage X (Q8_1 -> half2 * 2^-7) once in LDS for all 8 waves, unpack 8 int8
+//     weights once via v_perm_b32 + v_pk_add_f16 (10 VALU ops, bit-exact for all [-128,127]),
+//     and accumulate across all NC columns via v_pk_fma_f16 (4 ops/col, 2x FP16 rate).
+//     Opt-out: STRATA_RDNA1_Q80_PKF16=0.
+// ===========================================================================
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__))
+__device__ __forceinline__ void rdna1_i8x4_to_h2(uint32_t w, __half2& h0, __half2& h1) {
+    const uint32_t u = w ^ 0x80808080u;
+    const uint32_t r0 = __builtin_amdgcn_perm(0x64006400u, u, 0x05010500u);
+    const uint32_t r1 = __builtin_amdgcn_perm(0x64006400u, u, 0x05030502u);
+    __half2 t0, t1;
+    __builtin_memcpy(&t0, &r0, 4);
+    __builtin_memcpy(&t1, &r1, 4);
+    const __half2 bias = __float2half2_rn(-1152.0f);
+    h0 = __hadd2(t0, bias);
+    h1 = __hadd2(t1, bias);
+}
+#endif
+
+template <int NC>
+__global__ void __launch_bounds__(256) hip_q80_pkf16_r1_kernel(
+    const uint8_t* __restrict__ W, std::size_t row_bytes,
+    const block_q8_1* __restrict__ X, float* __restrict__ Y,
+    int n_in, int n_out, float global_scale,
+    const uint8_t* __restrict__ W2 = nullptr, float* __restrict__ Y2 = nullptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__))
+    // 1 row/wave (8 rows/CTA) + 1024-elem (32-block) K-tiled LDS staging:
+    //   - Cuts LDS to NC * 2176 B (8.7 KiB at NC=4 -> >= 4 WG/CU even for n_in=4096 out-proj!)
+    //   - Keeps 2x more CTAs/waves than 2-row/wave so n_out=512 (shared) and n_in=512 stay CU-saturated.
+    constexpr int kTileBlk = 32;   // 32 Q8_0/Q8_1 blocks = 1024 elements per K tile
+    extern __shared__ unsigned char smem_raw[];
+    const int nb = n_in >> 5;
+    __half2* sx = reinterpret_cast<__half2*>(smem_raw);                         // [NC][kTileBlk * 16]
+    float* sxd = reinterpret_cast<float*>(sx + (std::size_t) NC * kTileBlk * 16); // [NC][kTileBlk]
+
+    const int tid = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int blocks_per_mat = (n_out + 7) >> 3;
+    int bx_local = (int) blockIdx.x;
+    if (W2 != nullptr && bx_local >= blocks_per_mat) {
+        bx_local -= blocks_per_mat;
+        W = W2;
+        Y = Y2;
+    }
+    const int row = bx_local * 8 + wave;
+    const bool has_row = row < n_out;
+    const uint8_t* wr = has_row ? (W + (std::size_t) row * row_bytes) : nullptr;
+
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+    const __half2 inv128 = __float2half2_rn(1.0f / 128.0f);
+    const int b_lane = lane >> 2;   // 0..7
+    const int q_lane = lane & 3;    // 0..3
+
+    for (int b_base = 0; b_base < nb; b_base += kTileBlk) {
+        const int blks_here = min(kTileBlk, nb - b_base);
+        const int total_pairs = NC * blks_here * 4;
+        for (int idx = tid; idx < total_pairs; idx += 256) {
+            const int c = idx / (blks_here * 4);
+            const int rem = idx - c * (blks_here * 4);
+            const int tb = rem >> 2;
+            const int q = rem & 3;
+            const block_q8_1* bx = X + (std::size_t) c * nb + (b_base + tb);
+            const uint32_t x0 = static_cast<uint32_t>(hip_ld_b4(bx->qs, 2 * q + 0));
+            const uint32_t x1 = static_cast<uint32_t>(hip_ld_b4(bx->qs, 2 * q + 1));
+            __half2 h0, h1, h2, h3;
+            rdna1_i8x4_to_h2(x0, h0, h1);
+            rdna1_i8x4_to_h2(x1, h2, h3);
+            __half2* dst = sx + ((std::size_t) c * kTileBlk + tb) * 16 + q * 4;
+            dst[0] = __hmul2(h0, inv128);
+            dst[1] = __hmul2(h1, inv128);
+            dst[2] = __hmul2(h2, inv128);
+            dst[3] = __hmul2(h3, inv128);
+            if (q == 0) sxd[(std::size_t) c * kTileBlk + tb] = __low2float(bx->ds) * 128.0f;
+        }
+        hip_lds_barrier();
+
+        if (has_row) {
+            int tb0 = 0;
+            for (; tb0 + 16 <= blks_here; tb0 += 16) {
+                const int tb_a = tb0 + b_lane;
+                const int tb_b = tb0 + 8 + b_lane;
+                const auto* wb_a = reinterpret_cast<const block_q8_0*>(wr) + (b_base + tb_a);
+                const auto* wb_b = reinterpret_cast<const block_q8_0*>(wr) + (b_base + tb_b);
+                const uint32_t w00 = static_cast<uint32_t>(hip_ld_b2(wb_a->qs, 2 * q_lane + 0));
+                const uint32_t w01 = static_cast<uint32_t>(hip_ld_b2(wb_a->qs, 2 * q_lane + 1));
+                const float wd0 = __half2float(wb_a->d);
+                const uint32_t w10 = static_cast<uint32_t>(hip_ld_b2(wb_b->qs, 2 * q_lane + 0));
+                const uint32_t w11 = static_cast<uint32_t>(hip_ld_b2(wb_b->qs, 2 * q_lane + 1));
+                const float wd1 = __half2float(wb_b->d);
+
+                __half2 wa0, wa1, wa2, wa3;
+                rdna1_i8x4_to_h2(w00, wa0, wa1);
+                rdna1_i8x4_to_h2(w01, wa2, wa3);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(sx + ((std::size_t) c * kTileBlk + tb_a) * 16 + q_lane * 4);
+                    __half2 xh0, xh1, xh2, xh3;
+                    __builtin_memcpy(&xh0, &xv.x, 4); __builtin_memcpy(&xh1, &xv.y, 4);
+                    __builtin_memcpy(&xh2, &xv.z, 4); __builtin_memcpy(&xh3, &xv.w, 4);
+                    __half2 p0 = __hfma2(wa1, xh1, __hmul2(wa0, xh0));
+                    __half2 p1 = __hfma2(wa3, xh3, __hmul2(wa2, xh2));
+                    const float2 f0 = __half22float2(p0);
+                    const float2 f1 = __half22float2(p1);
+                    acc[c] = fmaf(wd0 * sxd[(std::size_t) c * kTileBlk + tb_a], (f0.x + f0.y) + (f1.x + f1.y), acc[c]);
+                }
+
+                __half2 wb0, wb1, wb2, wb3;
+                rdna1_i8x4_to_h2(w10, wb0, wb1);
+                rdna1_i8x4_to_h2(w11, wb2, wb3);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(sx + ((std::size_t) c * kTileBlk + tb_b) * 16 + q_lane * 4);
+                    __half2 xh0, xh1, xh2, xh3;
+                    __builtin_memcpy(&xh0, &xv.x, 4); __builtin_memcpy(&xh1, &xv.y, 4);
+                    __builtin_memcpy(&xh2, &xv.z, 4); __builtin_memcpy(&xh3, &xv.w, 4);
+                    __half2 p0 = __hfma2(wb1, xh1, __hmul2(wb0, xh0));
+                    __half2 p1 = __hfma2(wb3, xh3, __hmul2(wb2, xh2));
+                    const float2 f0 = __half22float2(p0);
+                    const float2 f1 = __half22float2(p1);
+                    acc[c] = fmaf(wd1 * sxd[(std::size_t) c * kTileBlk + tb_b], (f0.x + f0.y) + (f1.x + f1.y), acc[c]);
+                }
+            }
+            for (; tb0 < blks_here; tb0 += 8) {
+                const int tb_a = tb0 + b_lane;
+                if (tb_a < blks_here) {
+                    const auto* wb_a = reinterpret_cast<const block_q8_0*>(wr) + (b_base + tb_a);
+                    const uint32_t w00 = static_cast<uint32_t>(hip_ld_b2(wb_a->qs, 2 * q_lane + 0));
+                    const uint32_t w01 = static_cast<uint32_t>(hip_ld_b2(wb_a->qs, 2 * q_lane + 1));
+                    const float wd0 = __half2float(wb_a->d);
+                    __half2 wa0, wa1, wa2, wa3;
+                    rdna1_i8x4_to_h2(w00, wa0, wa1);
+                    rdna1_i8x4_to_h2(w01, wa2, wa3);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(sx + ((std::size_t) c * kTileBlk + tb_a) * 16 + q_lane * 4);
+                        __half2 xh0, xh1, xh2, xh3;
+                        __builtin_memcpy(&xh0, &xv.x, 4); __builtin_memcpy(&xh1, &xv.y, 4);
+                        __builtin_memcpy(&xh2, &xv.z, 4); __builtin_memcpy(&xh3, &xv.w, 4);
+                        __half2 p0 = __hfma2(wa1, xh1, __hmul2(wa0, xh0));
+                        __half2 p1 = __hfma2(wa3, xh3, __hmul2(wa2, xh2));
+                        const float2 f0 = __half22float2(p0);
+                        const float2 f1 = __half22float2(p1);
+                        acc[c] = fmaf(wd0 * sxd[(std::size_t) c * kTileBlk + tb_a], (f0.x + f0.y) + (f1.x + f1.y), acc[c]);
+                    }
+                }
+            }
+        }
+        if (b_base + kTileBlk < nb) hip_lds_barrier();
+    }
+
+    if (has_row) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float v = hip_wsum32(acc[c]) * global_scale;
+            if (lane == 0) Y[(std::size_t) c * n_out + row] = v;
+        }
+    }
+#else
+    (void) W; (void) row_bytes; (void) X; (void) Y; (void) n_in; (void) n_out; (void) global_scale;
+    (void) W2; (void) Y2;
+#endif
+}
+
+int rdna1_q80_pkf16_mode() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_RDNA1_Q80_PKF16");
+        if (v == nullptr || v[0] == '\0') return 1;
+        return std::atoi(v);
+    }();
+    if (env <= 0) return 0;
+    static int dev_ok[64] = {};   // 0=unknown, 1=no, 2=yes
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) { (void) hipGetLastError(); return 0; }
+    if (dev_ok[dev] == 0) {
+        hipDeviceProp_t prop{};
+        dev_ok[dev] = (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+                       strata::kernels::gfx_arch_is_gfx101x(prop.gcnArchName)) ? 2 : 1;
+    }
+    return dev_ok[dev] == 2 ? env : 0;
+}
+
+bool launch_q80_pkf16_r1(const uint8_t* W, std::size_t rb, const block_q8_1* X, float* Y,
+                         int n_in, int n_out, int ncols, float gscale, hipStream_t s,
+                         const uint8_t* W2 = nullptr, float* Y2 = nullptr) {
+    const int mode = rdna1_q80_pkf16_mode();
+    if (mode <= 0 || (n_in & 31) != 0) return false;
+    if (mode >= 2 && ncols < mode) return false;
+    // Need enough output rows (>= 512 total across single or pair) to saturate RDNA1's 36 CUs at 8 rows/CTA;
+    // small matrices like QSA k/v (n_out=256) run faster on the LDS-free fallback kernel.
+    if (n_out * (W2 ? 2 : 1) < 512) return false;
+    constexpr int kTileBlk = 32;
+    const int max_nc = 6;   // 6 * 2176 B = 13.05 KiB LDS -> >= 4 WG/CU!
+    const std::size_t per_col = (std::size_t) kTileBlk * (16 * sizeof(__half2) + sizeof(float));
+    const unsigned blocks = static_cast<unsigned>(((n_out + 7) / 8) * (W2 ? 2 : 1));
+    const int xs = n_in / 32;
+    for (int c0 = 0; c0 < ncols; c0 += max_nc) {
+        const int nc = std::min(ncols - c0, max_nc);
+        const std::size_t sh = (std::size_t) nc * per_col;
+        const block_q8_1* xc = X + (std::size_t) c0 * xs;
+        float* yc = Y + (std::size_t) c0 * n_out;
+        float* y2c = Y2 ? (Y2 + (std::size_t) c0 * n_out) : nullptr;
+        switch (nc) {
+            case 1: hip_q80_pkf16_r1_kernel<1><<<blocks, 256, sh, s>>>(W, rb, xc, yc, n_in, n_out, gscale, W2, y2c); break;
+            case 2: hip_q80_pkf16_r1_kernel<2><<<blocks, 256, sh, s>>>(W, rb, xc, yc, n_in, n_out, gscale, W2, y2c); break;
+            case 3: hip_q80_pkf16_r1_kernel<3><<<blocks, 256, sh, s>>>(W, rb, xc, yc, n_in, n_out, gscale, W2, y2c); break;
+            case 4: hip_q80_pkf16_r1_kernel<4><<<blocks, 256, sh, s>>>(W, rb, xc, yc, n_in, n_out, gscale, W2, y2c); break;
+            case 5: hip_q80_pkf16_r1_kernel<5><<<blocks, 256, sh, s>>>(W, rb, xc, yc, n_in, n_out, gscale, W2, y2c); break;
+            default: hip_q80_pkf16_r1_kernel<6><<<blocks, 256, sh, s>>>(W, rb, xc, yc, n_in, n_out, gscale, W2, y2c); break;
+        }
+    }
+    return true;
+}
+
 template <int TY>
 void launch_dp4a_mmvq_ty(const uint8_t* W, std::size_t rb, const block_q8_1* X, float* Y,
                          int n_in, int n_out, int ncols, float gscale, hipStream_t s) {
     const unsigned blocks = static_cast<unsigned>((n_out + 7) / 8);
     const int xs = n_in / 32;
+    if constexpr (TY == 8) {
+        if (launch_q80_pkf16_r1(W, rb, X, Y, n_in, n_out, ncols, gscale, s)) return;
+    }
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
         const block_q8_1* xc = X + static_cast<std::size_t>(c0) * xs;
@@ -667,6 +892,19 @@ bool hip_unsloth_dp4a_mmvq(int ggml_type, const void* W_quant, const void* X_q8_
         case 23: launch_dp4a_mmvq_ty<23>(wb, rb, xq, Y, n_in, n_out, ncols, global_scale, s); break;
         case 40: launch_dp4a_mmvq_ty<40>(wb, rb, xq, Y, n_in, n_out, ncols, global_scale, s); break;
         default: return false;
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
+bool hip_unsloth_dp4a_mmvq_q80_pair(const void* W1, const void* W2, const void* X_q8_1,
+                                    float* Y1, float* Y2, int n_in, int n_out, int ncols, void* stream) {
+    if (!W1 || !W2 || !X_q8_1 || !Y1 || !Y2 || n_in <= 0 || n_out <= 0 || ncols < 1) return false;
+    const std::size_t rb = hip_quant_row_bytes(8, n_in);
+    if (rb == 0u) return false;
+    if (!launch_q80_pkf16_r1(static_cast<const uint8_t*>(W1), rb, static_cast<const block_q8_1*>(X_q8_1), Y1,
+                             n_in, n_out, ncols, 1.0f, static_cast<hipStream_t>(stream),
+                             static_cast<const uint8_t*>(W2), Y2)) {
+        return false;
     }
     return hipGetLastError() == hipSuccess;
 }

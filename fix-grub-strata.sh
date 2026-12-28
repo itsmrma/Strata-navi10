@@ -18,10 +18,10 @@ QWEN4_CFG="${STRATA_QWEN4_CONFIG:-$USER_HOME/Strata/strata-lan.json}"
 M5_CFG="${STRATA_MISTRAL5_CONFIG:-$SCRIPT_DIR/mistral-5-nano/data/strata-mistral-5-nano.json}"
 STRATA_API_KEY_VAL="${STRATA_API_KEY:-strata-local}"
 
-# Compute AMDGPU/TTM pinned-RAM kernel params for headless AI boot (~88% of total RAM).
-# Default Linux TTM caps pinned RAM at 50% (15.6 GiB on 32 GiB), forcing Mistral 5 Nano (23.1 GiB)
-# and Qwen4 (11.8 GiB + 2.6 GiB KV) to spill experts to pageable RAM. At 88% (~27.5 GiB on 32 GiB),
-# Strata's 85% safe cap unlocks ~23.4 GiB pinned RAM so both models pin ~100% of experts in RAM.
+# Compute AMDGPU/TTM pinned-RAM kernel params for headless AI boot (80% of total RAM, keeping >=6 GiB
+# free for Fedora headless OS + SSD PLE page cache so 200K-context prefills never thrash or OOM).
+# Default Linux TTM caps pinned RAM at 50% (~15.6 GiB on 32 GiB); 80% (~25.0 GiB on 32 GiB) gives
+# ample headroom for both Qwen4-35B-A3B (256K lazy KV + experts) and Mistral 5 Nano.
 read -r TTM_PAGES TTM_GTT_MIB TOTAL_RAM_GIB < <(python3 - <<'PY'
 mem_kib = 0
 with open("/proc/meminfo", encoding="utf-8") as f:
@@ -30,8 +30,8 @@ with open("/proc/meminfo", encoding="utf-8") as f:
             mem_kib = int(line.split()[1])
             break
 total_gib = mem_kib / (1024 * 1024)
-# Keep at least ~3.5 GiB for Linux headless kernel + page cache, capped at 88% of RAM
-target_kib = min(int(mem_kib * 0.88), max(mem_kib - 3670016, mem_kib // 2))
+# Keep at least 6 GiB for Linux headless kernel + page cache, capped at 80% of RAM
+target_kib = min(int(mem_kib * 0.80), max(mem_kib - 6291456, mem_kib // 2))
 pages = target_kib // 4
 gtt_mib = target_kib // 1024
 print(pages, gtt_mib, f"{total_gib:.1f}")
@@ -68,10 +68,19 @@ User=${RUN_USER}
 Group=${RUN_GROUP}
 WorkingDirectory=${SCRIPT_DIR}
 Environment=STRATA_CONFIG=${QWEN4_CFG}
+Environment=STRATA_QWEN_MAX_CONTEXT=${STRATA_QWEN_MAX_CONTEXT:-262144}
+Environment=STRATA_QWEN_KV_RESIDENT=${STRATA_QWEN_KV_RESIDENT:-4096}
+Environment=STRATA_QWEN_PREFILL=${STRATA_QWEN_PREFILL:-auto}
+Environment=STRATA_QWEN_SPEC=${STRATA_QWEN_SPEC:-4}
+Environment=STRATA_QWEN_SPEC_MIN_P=${STRATA_QWEN_SPEC_MIN_P:-0.35}
+Environment=STRATA_QWEN_MTP_Q4=${STRATA_QWEN_MTP_Q4:-head}
+Environment=STRATA_QWEN_REASONING_EFFORT=${STRATA_QWEN_REASONING_EFFORT:-low}
+Environment=STRATA_QWEN_VRAM_RESERVE_MIB=${STRATA_QWEN_VRAM_RESERVE_MIB:-128}
 Environment=STRATA_HEADLESS=1
 Environment=STRATA_HOST=0.0.0.0
 Environment=STRATA_PORT=8080
 Environment=STRATA_API_KEY=${STRATA_API_KEY_VAL}
+OOMScoreAdjust=-500
 LimitMEMLOCK=infinity
 LimitRTTIME=infinity
 LimitNOFILE=1048576
@@ -109,6 +118,7 @@ Environment=STRATA_HEADLESS=1
 Environment=STRATA_HOST=0.0.0.0
 Environment=STRATA_PORT=8080
 Environment=STRATA_API_KEY=${STRATA_API_KEY_VAL}
+OOMScoreAdjust=-500
 LimitMEMLOCK=infinity
 LimitRTTIME=infinity
 LimitNOFILE=1048576
@@ -142,7 +152,8 @@ RemainAfterExit=yes
 # 100% stock hardware limits (no overclock, no voltage/power-cap changes):
 # - AMD factory COMPUTE power profile (index 5) keeps GPU clocks steady between CPU-expert waits.
 # - AMD P-State EPP=performance minimizes Zen 3 boost ramp-up latency out of MWAITX.
-# - THP defrag=defer lets Strata's MADV_HUGEPAGE work without synchronous compaction stalls.
+# - THP enabled=madvise + defrag=defer lets Strata's MADV_HUGEPAGE work without compaction stalls.
+# - vm.swappiness=10 & vfs_cache_pressure=50 keep mmap'd experts and PLE SSD pages hot at 160K-200K.
 ExecStart=/usr/bin/bash -c '\
   for d in /sys/class/drm/card*/device; do \
     [ -w "$d/power_dpm_force_performance_level" ] && [ -w "$d/pp_power_profile_mode" ] && \
@@ -152,7 +163,9 @@ ExecStart=/usr/bin/bash -c '\
   for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do \
     [ -w "$f" ] && echo performance > "$f" || true; \
   done; \
-  [ -w /sys/kernel/mm/transparent_hugepage/defrag ] && echo defer > /sys/kernel/mm/transparent_hugepage/defrag || true'
+  [ -w /sys/kernel/mm/transparent_hugepage/enabled ] && echo madvise > /sys/kernel/mm/transparent_hugepage/enabled || true; \
+  [ -w /sys/kernel/mm/transparent_hugepage/defrag ] && echo defer > /sys/kernel/mm/transparent_hugepage/defrag || true; \
+  sysctl -q -w vm.swappiness=10 vm.vfs_cache_pressure=50 2>/dev/null || true'
 
 [Install]
 WantedBy=strata.target strata-mistral5.target

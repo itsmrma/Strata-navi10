@@ -1695,7 +1695,7 @@ __global__ void __launch_bounds__((BM / 4) * 16, 2) k_gemm_pkf16_r1(
         load_w(0, vw_nxt);
         store_a(va_nxt, sa[0]);
         store_w(vw_nxt, sw[0]);
-        __syncthreads();
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
         int buf = 0;
         #pragma unroll 1
@@ -1734,7 +1734,7 @@ __global__ void __launch_bounds__((BM / 4) * 16, 2) k_gemm_pkf16_r1(
             if (has_nxt) {
                 store_a(va_nxt, sa[buf ^ 1]);
                 store_w(vw_nxt, sw[buf ^ 1]);
-                __syncthreads();
+                asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
             }
         }
     }
@@ -1828,7 +1828,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm_pkf16_r1_128x64(
         uint4 va0 = load_a(0, 0), va1 = load_a(0, 1), vw = load_w(0);
         store_a(va0, va1, sa[0]);
         store_w(vw, sw[0]);
-        __syncthreads();
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
         __half2 hacc[8][4];
         int buf = 0;
@@ -1876,7 +1876,7 @@ __global__ void __launch_bounds__(256, 2) k_gemm_pkf16_r1_128x64(
             if (has_nxt) {
                 store_a(va0, va1, sa[buf ^ 1]);
                 store_w(vw, sw[buf ^ 1]);
-                __syncthreads();
+                asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
             }
         }
     }

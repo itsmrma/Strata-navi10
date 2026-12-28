@@ -737,7 +737,9 @@ bool hip_exp8_auto_enabled(int dev) {
                 } else if (gcn_is_gfx11_wmma(prop.gcnArchName)) {
                     yes = !(v1151 != nullptr && v1151[0] == '0') && !(v11 != nullptr && v11[0] == '0') &&
                           !(off11 != nullptr && off11[0] == '0');
-                } else if (gcn_is_rdna2(prop.gcnArchName)) {
+                } else if (gcn_is_rdna2(prop.gcnArchName) ||
+                           gcn_is(prop.gcnArchName, "gfx1010") || gcn_is(prop.gcnArchName, "gfx1011") ||
+                           gcn_is(prop.gcnArchName, "gfx1012")) {
                     yes = (v1030 != nullptr && v1030[0] == '1') || (v_all != nullptr && v_all[0] == '1');
                 }
             }

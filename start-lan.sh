@@ -198,9 +198,13 @@ else:
         has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
         is_headless = (not has_gui) and (free_mib is None or free_mib >= 5750)
 
+    # Default reasoning effort for Qwen4-35B-A3B (clients/skills can still override per request to low/high/xhigh/off).
+    qwen_effort = os.environ.get("STRATA_QWEN_REASONING_EFFORT", "low").strip()
+    if qwen_effort and qwen_effort.lower() != "default":
+        cfg["reasoning_effort"] = qwen_effort
+
     # Measured RX 5600 XT 6 GB optimal KV defaults:
-    # --kv int8 --kv-resident 4096 beats k8v4/8192 on prefill (+45-50%, 318 vs 212 tok/s),
-    # decode (39.5 vs 38.0 tok/s), expert cache slots (1557 vs 1516-1539), and KL (0.0070 vs 0.0101).
+    # --kv int8 --kv-resident 4096 --max-context 262144 beats k8v4/8192 on prefill, decode, slots, and KL.
     qwen_ctx = os.environ.get("STRATA_QWEN_MAX_CTX", "262144")
     qwen_kv = os.environ.get("STRATA_QWEN_KV", "int8")
     qwen_kv_res = os.environ.get("STRATA_QWEN_KV_RESIDENT", "4096")
@@ -256,19 +260,29 @@ else:
         if not os.environ.get("STRATA_QWEN_SPEC"):
             args = set_flag("--spec", "4")
         if "--spec-min-p" not in args:
-            args = set_flag("--spec-min-p", os.environ.get("STRATA_QWEN_SPEC_MIN_P", "0.5"))
+            args = set_flag("--spec-min-p", os.environ.get("STRATA_QWEN_SPEC_MIN_P", "0.35"))
         if "--mtp-q4" not in args:
-            args = set_flag("--mtp-q4", os.environ.get("STRATA_QWEN_MTP_Q4", "all"))
+            args = set_flag("--mtp-q4", os.environ.get("STRATA_QWEN_MTP_Q4", "head"))
+        dvocab_env = os.environ.get("STRATA_QWEN_MTP_DRAFT_VOCAB", "").strip()
+        if dvocab_env.lower() not in ("0", "off", "false", "no") and "--mtp-draft-vocab" not in args:
+            if dvocab_env and pathlib.Path(dvocab_env).is_file():
+                args = set_flag("--mtp-draft-vocab", dvocab_env)
+            else:
+                for cand_dv in (
+                    pathlib.Path(strata_exe).parent.parent / "data" / "draft_vocab_latin.bin",
+                    pathlib.Path(os.environ.get("STRATA_TERM_DIR", "")) / "data" / "draft_vocab_latin.bin",
+                ):
+                    if cand_dv.is_file():
+                        args = set_flag("--mtp-draft-vocab", str(cand_dv))
+                        break
 
-    # Prefill chunk: 4096 in headless (~6 GiB free VRAM), auto under a desktop session
-    # (< 5750 MiB free VRAM) so 4K+ prompts borrow cache slots cleanly and never OOM on 6 GB RX 5600 XT.
+    # Prefill chunk: auto borrows VRAM cache slots cleanly (avoids --prefill 4096 OOM with MTP on 6 GB RX 5600 XT
+    # and still picks full 4095-4096 token chunks across 4K..200K with ~1800+ slots).
     qwen_prefill = os.environ.get("STRATA_QWEN_PREFILL", "").strip()
     if qwen_prefill:
         args = set_flag("--prefill", qwen_prefill)
-    elif "--mtp" in args and not is_headless:
-        args = set_flag("--prefill", "auto")
     else:
-        args = set_flag("--prefill", "4096")
+        args = set_flag("--prefill", "auto")
 
     # Vision is OFF by default on 6 GB RX 5600 XT to free VRAM/RAM for expert cache slots.
     # Set STRATA_QWEN_VISION=1 to re-enable vision.
@@ -335,6 +349,7 @@ else:
             "STRATA_QWEN_MAX_CTX", "STRATA_QWEN_KV", "STRATA_QWEN_KV_RESIDENT",
             "STRATA_QWEN_VRAM_RESERVE", "STRATA_QWEN_VISION", "STRATA_QWEN_MTP",
             "STRATA_QWEN_SPEC", "STRATA_QWEN_SPEC_MIN_P", "STRATA_QWEN_MTP_Q4",
+            "STRATA_QWEN_MTP_DRAFT_VOCAB", "STRATA_QWEN_REASONING_EFFORT",
             "STRATA_QWEN_PREFILL",
         ):
             env[k] = v

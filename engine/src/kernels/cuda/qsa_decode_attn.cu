@@ -4,6 +4,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/rdna23_opt.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -4513,7 +4514,28 @@ __global__ void __launch_bounds__(THREADS) attn_prompt_rx6700_fast_kernel(
 bool qsa_prompt_attn_rx6700_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                   int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (n_q < 16 || !strata::core::rdna23_rx6700xt() || qsa_pools_fp8(pools) ||
+    const bool is_rx6700 = strata::core::rdna23_rx6700xt();
+    int r1_mode = 0;   // 0=off, 1=fast (1-pass), 2=exact (2-pass fp32, bit-exact with default)
+    if (!is_rx6700) {
+        static const int env_r1 = [] {
+            const char* v = std::getenv("STRATA_RDNA1_PROMPT_ATTN");
+            if (v == nullptr || v[0] == '\0') return 2;
+            return std::atoi(v);
+        }();
+        if (env_r1 > 0) {
+            static int dev_is_r1[64] = {};   // 0=unknown, 1=no, 2=yes
+            int dev = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                if (dev_is_r1[dev] == 0) {
+                    cudaDeviceProp prop{};
+                    dev_is_r1[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                                      strata::kernels::gfx_arch_is_gfx101x(prop.gcnArchName)) ? 2 : 1;
+                }
+                if (dev_is_r1[dev] == 2) r1_mode = env_r1;
+            }
+        }
+    }
+    if (n_q < 16 || (!is_rx6700 && r1_mode <= 0) || qsa_pools_fp8(pools) ||
         pools.k_q4 != nullptr || pools.v_q4 != nullptr || s.head_dim != HD ||
         s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !q || !ids || !steps || !pools.page_table || !attn)
         return false;
@@ -4523,7 +4545,8 @@ bool qsa_prompt_attn_rx6700_batch(const float* q, const QsaAttnPools& pools, con
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_q, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
-    if (strata::core::rdna23_exact()) {
+    const bool use_exact = is_rx6700 ? strata::core::rdna23_exact() : (r1_mode >= 2);
+    if (use_exact) {
         if (kv_mode == 1)
             attn_prompt_rx6700_exact_kernel<1><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
                                                                            (int) s.page_size, scale, attn, (int) cap);

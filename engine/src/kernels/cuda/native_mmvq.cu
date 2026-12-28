@@ -94,6 +94,8 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q80_r1_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q80_r1_pair(const void* w1, const void* w2, const void* xq, float* y1, float* y2, int n_in, int n_out, int ncols, void* stream);
 
 namespace {
 
@@ -5967,6 +5969,10 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const auto& reg = q8_packed_registry();
     if (reg.count(w1) || reg.count(w2)) return false;
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (rdna_q80_r1_pair(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream)) {
+        launch_check();
+        return true;
+    }
     if (ncols >= 4 && strata::core::kqp_amd_wmma_dense()) {
         if (dense_i8_tc_mmvq_pair_exact_r97(ggml_type, w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream)) {
             launch_check();
@@ -6058,6 +6064,10 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
             rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
         if (ncols >= 1 && ncols <= 3 && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_Q8_DPP", false) &&
             rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    }
+    if (!native_q8_0_is_inplace(weights) && rdna_q80_r1_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        launch_check();
+        return;
     }
 #endif
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors

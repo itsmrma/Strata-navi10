@@ -906,7 +906,11 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             }
         }
         wait_prefetches();
-        if (strata::core::rdna23_cpu_active() && n >= 512) {   // (false on a refused card and in a CUDA build: generate.cpp clears the gate)
+        static const bool ple_dedup_env = [] {
+            const char* v = std::getenv("STRATA_PLE_DEDUP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if ((strata::core::rdna23_cpu_active() || ple_dedup_env) && n >= 512) {   // (bit-exact row dedup + multi-thread decode)
             std::vector<uint32_t> unique_rows;
             unique_rows.reserve(n);
             std::vector<uint32_t> row_map(n);
